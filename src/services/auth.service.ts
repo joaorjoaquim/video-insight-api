@@ -155,6 +155,21 @@ export async function revokeAllForUser(
   );
 }
 
+/** Whether this token, or the one it was just traded for, keeps a live session of this person. */
+export async function ownsSession(
+  manager: EntityManager,
+  token: string | undefined,
+  userId: number
+): Promise<boolean> {
+  if (!token) return false;
+  const [row] = await manager.query(
+    `SELECT 1 FROM refresh_tokens mine JOIN refresh_tokens live ON live.family = mine.family
+      WHERE mine."tokenHash" = $1 AND mine."userId" = $2 AND NOT live.revoked AND live."expiresAt" > now() LIMIT 1`,
+    [hashOf(token), userId]
+  );
+  return !!row;
+}
+
 /** Expired a day ago or more, so a token refused today can still be told from one that never existed. */
 export async function deleteExpiredSessions(): Promise<void> {
   await connectionSource.query(

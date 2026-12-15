@@ -22,6 +22,7 @@ export async function refreshController(
 
     const user = await UserRepository.findOne({ where: { id: result.userId } });
     if (!user) {
+      await revokeRefreshToken(result.newToken);
       return reply.status(401).send({ message: 'User not found' });
     }
 

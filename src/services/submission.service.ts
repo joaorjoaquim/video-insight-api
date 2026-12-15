@@ -1,3 +1,4 @@
+import type { EntityManager } from 'typeorm';
 import { connectionSource } from '../config/db.config';
 import {
   CreditTransactionEntity,
@@ -15,6 +16,12 @@ import { extractYouTubeId, vdcEnabled } from './transcript-providers';
 export const VIDEO_PRICE = 5;
 const MAX_IN_PROGRESS = 3;
 const SUBMISSION_LOCK = 160_602;
+
+export const lockSubmissions = (manager: EntityManager, userId: number) =>
+  manager.query('SELECT pg_advisory_xact_lock($1, $2)', [
+    SUBMISSION_LOCK,
+    userId,
+  ]);
 
 type RefusalCode =
   | 'UNSUPPORTED_URL'
@@ -51,10 +58,7 @@ export async function createVideoWithCredits(
 
   const result = await connectionSource.transaction(
     async (manager): Promise<SubmissionResult> => {
-      await manager.query('SELECT pg_advisory_xact_lock($1, $2)', [
-        SUBMISSION_LOCK,
-        userId,
-      ]);
+      await lockSubmissions(manager, userId);
 
       const inProgress = await manager
         .createQueryBuilder(VideoEntity, 'video')

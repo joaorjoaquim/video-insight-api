@@ -60,6 +60,7 @@ src/
 │   ├── transcript-providers/             # gemini, supadata, videodowncut (flag), daily cap, YouTube URL parsing
 │   ├── analysis/                         # Transcript → summary, parts and points with evidence (prompts, models, quotes)
 │   ├── promo.service.ts                  # Promo code redemption (DB transaction), admin create/list
+│   ├── account.service.ts                # Delete and export an account, daily clean-up
 │   ├── share.service.ts                  # Public links: open, close, what a visitor sees, reports
 │   └── cron.service.ts                   # runExpirePromoCodes, runWeeklyCreditRestore
 ├── controllers/                          # Request handlers
@@ -96,6 +97,8 @@ src/
 | GET | `/user/profile` | JWT | Current user data |
 | GET | `/user/:id` | — | Get user by ID |
 | GET | `/user/referral` | JWT | Referral code + URL + stats; auto-generates code if missing |
+| GET | `/user/me/export?after=` | JWT | A copy of everything, ten videos a page; `next` is null at the end |
+| DELETE | `/user/me` | JWT + session cookie | Body `{ confirm: <e-mail> }` → 204. Erases the person and all that points to them |
 | POST | `/video` | JWT | Submit a YouTube URL. 422 `UNSUPPORTED_URL`, 429 `TOO_MANY_IN_PROGRESS`, 400 `INSUFFICIENT_CREDITS` |
 | GET | `/video` | JWT | List user's videos (card fields only, 100 at most) |
 | GET | `/video/:id` | JWT | Get video details |
@@ -111,7 +114,7 @@ src/
 | POST | `/credits/admin/deduct` | X-Admin-Hash | Deduct credits from user |
 | POST | `/credits/admin/promo` | X-Admin-Hash | Create promo code |
 | GET | `/credits/admin/promos` | X-Admin-Hash | List all promo codes |
-| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes, expired sessions, reports older than a year |
+| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes, expired sessions, reports older than a year, events older than 29 days, rows of deleted accounts |
 | GET | `/internal/cron/restore-credits` | Bearer CRON_SECRET | Restore weekly credit floor (default 100) |
 
 ---
@@ -150,6 +153,10 @@ Rules that keep it correct:
 - A Gemini window refused for overload (HTTP 5xx) is asked for up to 4 times; an answer that may have been billed is repeated at most once. `RECITATION` (the filter that blocks law read aloud) goes again as two halves.
 - Windows still missing are filled from the video's own captions (`assembleTranscript`). Without captions they show as `[trecho sem transcrição]`, up to 10% of the video; above that the captions alone are used, or the video fails with a refund.
 - Both steps must fit `maxDuration` (300 s, `vercel.json`).
+
+## Deleting an account
+
+`src/services/account.service.ts`: one transaction, all or nothing, with the locks in the order the rest of the API takes them. Besides the access token it asks for the e-mail typed and for a live session cookie of the same person. What the account had used of today's AI budget stays in `deleted_usage`, which says nothing about whose it was: without it, create, use, delete and repeat would empty the quota. Anything new that points to a person has to be added there. Proved by `scripts/api-account-check.ts` in the workspace.
 
 ## Public links
 

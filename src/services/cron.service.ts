@@ -2,6 +2,7 @@ import { WriteDataSource } from '../config/db.config';
 import { UserRepository } from '../repositories/user.repository';
 import { UserEntity } from '../entities/User';
 import { grantCreditsInternal } from './credit.service';
+import { deleteLeftovers, deleteOldEvents } from './account.service';
 import { deleteExpiredSessions } from './auth.service';
 import { expirePromoCodes } from './promo.service';
 import { deleteOldReports } from './share.service';
@@ -19,6 +20,8 @@ export async function runExpirePromoCodes(): Promise<{ expired: number }> {
     }),
     deleteExpiredSessions(),
     deleteOldReports(),
+    deleteOldEvents(),
+    deleteLeftovers(),
   ]);
 
   const failures = parts.flatMap((part) =>
@@ -44,14 +47,19 @@ export async function runWeeklyCreditRestore(): Promise<{ usersRestored: number;
     for (const user of users) {
       if (user.credits < WEEKLY_CREDIT_FLOOR) {
         const topUp = WEEKLY_CREDIT_FLOOR - user.credits;
-        await grantCreditsInternal(
-          user.id,
-          topUp,
-          `Weekly credit restore (floor: ${WEEKLY_CREDIT_FLOOR})`,
-          'weekly_restore'
-        );
-        usersRestored++;
-        creditsGranted += topUp;
+        try {
+          await grantCreditsInternal(
+            user.id,
+            topUp,
+            `Weekly credit restore (floor: ${WEEKLY_CREDIT_FLOOR})`,
+            'weekly_restore'
+          );
+          usersRestored++;
+          creditsGranted += topUp;
+        } catch (err) {
+          // An account deleted halfway must not keep the others from their credits.
+          logger.error({ err, userId: user.id }, 'cron_weekly_credit_restore_skipped');
+        }
       }
     }
 

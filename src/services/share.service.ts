@@ -1,5 +1,5 @@
 import { randomInt } from 'crypto';
-import { QueryFailedError } from 'typeorm';
+import { QueryFailedError, type EntityManager } from 'typeorm';
 import { connectionSource } from '../config/db.config';
 import logger from '../config/logger';
 import { ShareReportEntity } from '../entities/ShareReport';
@@ -92,7 +92,7 @@ export async function openShare(
 }
 
 /** Asks the site to drop its copy of the page. The site checks here that the link is closed, so it needs no secret. */
-async function purge(shareId: string): Promise<boolean> {
+export async function purge(shareId: string): Promise<boolean> {
   try {
     const { status } = await fetch(
       `${process.env.FRONTEND_URL || 'http://localhost:3000'}/api/shared/${shareId}/purge`,
@@ -113,6 +113,19 @@ export async function closeShare(videoId: number): Promise<boolean> {
   await query(`UPDATE video_shares SET "revokedAt" = now() WHERE id = $1`, [open]);
   logger.info({ videoId }, 'share_closed');
   return purge(open);
+}
+
+/** Closes every open link of a person. The caller purges the pages once its transaction is through. */
+export async function closeSharesOf(
+  manager: EntityManager,
+  userId: number
+): Promise<string[]> {
+  const [closed] = await manager.query(
+    `UPDATE video_shares s SET "revokedAt" = now() FROM videos v
+      WHERE v.id = s."videoId" AND v."userId" = $1 AND s."revokedAt" IS NULL RETURNING s.id`,
+    [userId]
+  );
+  return closed.map(({ id }: { id: string }) => id);
 }
 
 function shorten(quote: string): string {

@@ -14,7 +14,7 @@ jest.mock('../src/repositories/user.repository', () => ({
 }));
 jest.mock('../src/config/db.config', () => {
   const manager = {
-    query: jest.fn(async () => []),
+    query: jest.fn(async () => [{ found: 1 }]),
     save: jest.fn(async (user) => ({ id: 9, ...user })),
   };
   return {

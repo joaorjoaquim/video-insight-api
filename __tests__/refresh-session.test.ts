@@ -18,6 +18,10 @@ jest.mock('../src/services/auth.service', () => ({
 jest.mock('../src/services/share.service', () => ({
   deleteOldReports: jest.fn(async () => {}),
 }));
+jest.mock('../src/services/account.service', () => ({
+  deleteOldEvents: jest.fn(async () => {}),
+  deleteLeftovers: jest.fn(async () => {}),
+}));
 jest.mock('../src/services/promo.service', () => ({
   expirePromoCodes: jest.fn(),
 }));
@@ -82,6 +86,7 @@ describe('refresh', () => {
       expect(res.statusCode).toBe(401);
       expect(res.headers['set-cookie']).toBeUndefined();
     }
+    expect(revokeRefreshToken).toHaveBeenCalledWith('next');
   });
 });
 

@@ -19,6 +19,7 @@ const dbHook = initializeConnections as jest.Mock;
 const findByEmail = getUserByEmail as jest.Mock;
 
 const VALID_BODIES: Record<string, Record<string, unknown>> = {
+  'DELETE /user/me': { confirm: 'a@example.com' },
   'POST /shared/:shareId/report': { reason: 'rights', message: 'mine' },
   'POST /auth/signup': { email: 'a@example.com', password: 'abcdef1' },
   'POST /auth/login': { email: 'a@example.com', password: 'abcdef1' },
@@ -57,7 +58,8 @@ describe('request bodies', () => {
 
   it.each(Object.entries(VALID_BODIES))('%s answers 400 to an unknown field before any database work', async (name, body) => {
     dbHook.mockClear();
-    const res = await app.inject({ method: 'POST', url: name.split(' ')[1], payload: { ...body, role: 'admin' } });
+    const [method, url] = name.split(' ') as ['POST' | 'DELETE', string];
+    const res = await app.inject({ method, url, payload: { ...body, role: 'admin' } });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toEqual({ message: 'body must NOT have additional properties' });
     expect(dbHook).not.toHaveBeenCalled();

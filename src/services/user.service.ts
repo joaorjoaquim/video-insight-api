@@ -75,12 +75,21 @@ export async function createOrUpdateOAuthUser(
   if (!user.referralCode) user.referralCode = generateReferralCode();
 
   const savedUser = await connectionSource.transaction(async (manager) => {
+    if (user.id) {
+      const [stillHere] = await manager.query(
+        'SELECT 1 FROM users WHERE id = $1 FOR UPDATE',
+        [user.id]
+      );
+      if (!stillHere) return null;
+    }
     if (hadPassword) {
       await revokeAllForUser(manager, user.id);
       logger.warn({ userId: user.id, provider }, 'unproven_password_dropped');
     }
     return manager.save(user);
   });
+  // Deleted between the two reads: saving would have brought the old account back.
+  if (!savedUser) return createOrUpdateOAuthUser(provider, profile);
   logger.info({ userId: savedUser.id, provider }, 'oauth_user_upserted');
 
   const { password, ...userWithoutPassword } = savedUser;
