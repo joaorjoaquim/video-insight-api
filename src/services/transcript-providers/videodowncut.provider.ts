@@ -9,6 +9,10 @@ function formatTime(seconds: number): string {
 }
 
 const VDC_BASE = 'https://api.videodowncut.com/api';
+const TIMEOUT_MS = 20_000;
+
+/** Last resort, off by default: it downloads the media (owner decision D-034). */
+export const vdcEnabled = () => process.env.VDC_ENABLED === 'true';
 
 export interface VideoDownloadResponse {
   success: boolean;
@@ -54,6 +58,8 @@ export async function vdcDownloadVideo(
   ctx: VideoPipelineContext,
   videoUrl: string
 ): Promise<VideoDownloadResponse> {
+  if (!vdcEnabled()) return { success: false };
+
   const start = Date.now();
   const externalRequestId = `req_${Date.now()}`;
 
@@ -72,6 +78,7 @@ export async function vdcDownloadVideo(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: videoUrl }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const data = (await response.json()) as VideoDownloadResponse;
     const durationMs = Date.now() - start;
@@ -130,6 +137,8 @@ export async function vdcRequestTranscription(
   serviceVideoId: string,
   language?: string | null
 ): Promise<TranscriptionResponse> {
+  if (!vdcEnabled()) return { success: false };
+
   const start = Date.now();
   const externalRequestId = `trans_${Date.now()}`;
 
@@ -157,6 +166,7 @@ export async function vdcRequestTranscription(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const data = (await response.json()) as TranscriptionResponse;
   const durationMs = Date.now() - start;
@@ -198,10 +208,13 @@ export async function vdcCheckTranscriptionStatusOnce(
   ctx: VideoPipelineContext,
   transcriptionId: string
 ): Promise<TranscriptionStatusResponse> {
+  if (!vdcEnabled()) return { success: false };
+
   const start = Date.now();
 
   const response = await fetch(
-    `${VDC_BASE}/transcriptions/${transcriptionId}/status`
+    `${VDC_BASE}/transcriptions/${transcriptionId}/status`,
+    { signal: AbortSignal.timeout(TIMEOUT_MS) }
   );
   const data = (await response.json()) as TranscriptionStatusResponse;
 

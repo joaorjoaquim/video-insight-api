@@ -86,10 +86,6 @@ export async function logVideoEvent(
       errorCode: payload.errorCode ?? null,
       errorMessage: payload.errorMessage ?? null,
     });
-
-    await VideoRepository.update(ctx.videoId, {
-      lastStage: payload.stage,
-    });
   } catch (err) {
     logger.warn(
       { err, correlationId: ctx.correlationId, videoId: ctx.videoId },

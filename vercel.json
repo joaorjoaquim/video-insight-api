@@ -5,7 +5,7 @@
       "src": "src/api/index.ts",
       "use": "@vercel/node",
       "config": {
-        "maxDuration": 60,
+        "maxDuration": 300,
         "maxLambdaSize": "50mb"
       }
     }

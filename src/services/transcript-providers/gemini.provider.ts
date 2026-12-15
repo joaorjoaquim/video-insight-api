@@ -1,0 +1,475 @@
+import type { VideoPipelineContext } from '../../lib/video-types';
+import { logVideoEvent } from '../../lib/log-video-event';
+import type { TranscriptResult } from './types';
+
+const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const FRAMES_PER_SECOND = 0.05;
+
+// Measured on gemini-3.5-flash-lite at 0.05 fps (docs D-032). Another model needs a new measurement.
+const TOKENS_PER_SECOND = 35.6;
+
+const WINDOW_SECONDS = 300;
+const MIN_WINDOW_SECONDS = 60;
+const MAX_IN_FLIGHT = 8;
+const REQUEST_TIMEOUT_MS = 60_000;
+const RETRY_DELAY_MS = 4_000;
+const MAX_SILENT_GAP_SECONDS = 120;
+const MAX_MISSING_RATIO = 0.1;
+const MIN_SEGMENTS = 3;
+const HOLE_TEXT = '[trecho sem transcrição]';
+
+const PROMPT =
+  'Transcribe the speech of this video in the language the speaker uses. Never translate: if the speaker talks in Portuguese, write Portuguese. Start a new line at every sentence and begin each line with the time it starts in the video as [mm:ss] (minutes may exceed 59, e.g. [75:10]). Output only the transcript.';
+
+const LANGUAGE_NAMES = { pt: 'Portuguese', en: 'English', es: 'Spanish' };
+type Language = keyof typeof LANGUAGE_NAMES;
+
+// \b treats accented letters as word boundaries, so "você" needs explicit letter lookarounds.
+const stopwords = (words: string) =>
+  new RegExp(`(?<!\\p{L})(?:${words})(?!\\p{L})`, 'giu');
+const STOPWORDS: Record<Language, RegExp> = {
+  pt: stopwords('que|não|você|uma|então|gente|aqui|são|isso'),
+  en: stopwords('the|that|you|and|is|this|of|we'),
+  es: stopwords('los|las|pero|usted|entonces|aquí|eso|muy'),
+};
+
+export interface TranscriptWindow {
+  start: number;
+  end: number | null;
+}
+
+export interface TimedSegment {
+  time: string;
+  seconds: number;
+  text: string;
+}
+
+export type DurationEstimate =
+  | { ok: true; seconds: number }
+  | { ok: false; reason: 'rejected' | 'unavailable' };
+
+type Outcome =
+  | { kind: 'good'; segments: TimedSegment[] }
+  | { kind: 'silent' | 'transient' | 'unusable' | 'fatal' };
+
+interface Piece {
+  window: TranscriptWindow;
+  segments: TimedSegment[] | null;
+}
+
+interface GenerateContentResponse {
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string }> };
+    finishReason?: string;
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+  };
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const watchUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
+
+function formatTime(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function callGemini(
+  verb: 'countTokens' | 'generateContent',
+  body: unknown,
+  signal: AbortSignal
+): Promise<Response> {
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  return fetch(`${API_BASE}/${model}:${verb}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': process.env.GEMINI_API_KEY,
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+export function durationFromTokens(totalTokens: number): number {
+  return Math.round(totalTokens / TOKENS_PER_SECOND);
+}
+
+export async function estimateDuration(id: string): Promise<DurationEstimate> {
+  if (!process.env.GEMINI_API_KEY) return { ok: false, reason: 'unavailable' };
+
+  try {
+    const response = await callGemini(
+      'countTokens',
+      {
+        contents: [
+          {
+            parts: [
+              {
+                fileData: { fileUri: watchUrl(id) },
+                videoMetadata: { fps: FRAMES_PER_SECOND },
+              },
+            ],
+          },
+        ],
+      },
+      AbortSignal.timeout(10_000)
+    );
+    if ([400, 403, 404].includes(response.status)) {
+      return { ok: false, reason: 'rejected' };
+    }
+    if (!response.ok) return { ok: false, reason: 'unavailable' };
+
+    const { totalTokens } = (await response.json()) as { totalTokens?: number };
+    return totalTokens
+      ? { ok: true, seconds: durationFromTokens(totalTokens) }
+      : { ok: false, reason: 'unavailable' };
+  } catch {
+    return { ok: false, reason: 'unavailable' };
+  }
+}
+
+export async function youtubeOEmbed(
+  id: string
+): Promise<{ status: number; title?: string; thumbnail?: string }> {
+  try {
+    const response = await fetch(
+      `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(watchUrl(id))}`,
+      { signal: AbortSignal.timeout(5_000) }
+    );
+    if (!response.ok) return { status: response.status };
+    const data = (await response.json()) as {
+      title?: string;
+      thumbnail_url?: string;
+    };
+    return {
+      status: response.status,
+      title: data.title,
+      thumbnail: data.thumbnail_url,
+    };
+  } catch {
+    return { status: 0 };
+  }
+}
+
+export function planWindows(
+  duration: number,
+  size: number = WINDOW_SECONDS
+): TranscriptWindow[] {
+  const windows: TranscriptWindow[] = [];
+  for (let start = 0; start < duration; start += size) {
+    windows.push({ start, end: start + size });
+  }
+  if (
+    windows.length > 1 &&
+    duration - windows[windows.length - 1].start < MIN_WINDOW_SECONDS
+  ) {
+    windows.pop();
+  }
+  if (windows.length) windows[windows.length - 1].end = null;
+  return windows;
+}
+
+export function parseTranscript(text: string): TimedSegment[] {
+  const segments: TimedSegment[] = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const stamped = line.match(/^\[(\d{1,3}):(\d{2})\]\s*(.*)$/);
+    if (stamped) {
+      const seconds = Number(stamped[1]) * 60 + Number(stamped[2]);
+      segments.push({ time: formatTime(seconds), seconds, text: stamped[3] });
+    } else if (segments.length) {
+      const open = segments[segments.length - 1];
+      open.text = `${open.text} ${line}`.trim();
+    }
+  }
+  return segments.filter((segment) => segment.text);
+}
+
+export function detectLanguage(text: string): Language | null {
+  const ranked = (Object.keys(STOPWORDS) as Language[])
+    .map((code) => ({
+      code,
+      hits: (text.match(STOPWORDS[code]) ?? []).length,
+    }))
+    .sort((a, b) => b.hits - a.hits);
+  const [best, runnerUp] = ranked;
+  return best.hits >= 10 && best.hits >= runnerUp.hits * 3 ? best.code : null;
+}
+
+function coversWindow(
+  segments: TimedSegment[],
+  window: TranscriptWindow,
+  duration: number
+): boolean {
+  const end = window.end ?? duration;
+  const inside = segments.filter(
+    ({ seconds }) => seconds >= window.start - 10 && seconds <= end + 30
+  ).length;
+  if (inside < segments.length * 0.8) return false;
+
+  // The first window may open with music, so its gap only counts from the first line on.
+  let cursor = window.start === 0 ? segments[0].seconds : window.start;
+  for (const { seconds } of segments) {
+    if (seconds - cursor > MAX_SILENT_GAP_SECONDS) return false;
+    cursor = Math.max(cursor, seconds);
+  }
+  return end - cursor <= MAX_SILENT_GAP_SECONDS;
+}
+
+function createLimiter(limit: number) {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    } else {
+      active++;
+    }
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+function halves(window: TranscriptWindow, duration: number) {
+  const end = window.end ?? duration;
+  const middle = window.start + Math.round((end - window.start) / 2);
+  return [
+    { start: window.start, end: middle },
+    { start: middle, end: window.end },
+  ];
+}
+
+const joinText = (segments: TimedSegment[]) =>
+  segments.map((segment) => segment.text).join('\n');
+
+/**
+ * Transcribes a public YouTube video in parallel windows. Each window has one second attempt at most. Returns null
+ * when the result would not be a complete transcript, so the caller can try the next provider.
+ */
+export async function geminiTranscript(
+  ctx: VideoPipelineContext,
+  id: string,
+  duration: number,
+  deadline: number
+): Promise<TranscriptResult | null> {
+  if (!process.env.GEMINI_API_KEY) return null;
+
+  const limit = createLimiter(MAX_IN_FLIGHT);
+  const stop = new AbortController();
+
+  const request = (
+    window: TranscriptWindow,
+    attempt: 1 | 2,
+    { temperature = 0, hint = '' } = {}
+  ): Promise<Outcome> =>
+    limit(async () => {
+      const timeLeft = deadline - Date.now();
+      if (stop.signal.aborted || timeLeft <= 0) return { kind: 'transient' };
+
+      const startedAt = Date.now();
+      let httpStatus: number | undefined;
+      let errorMessage: string | undefined;
+      let body: GenerateContentResponse = {};
+      let outcome: Outcome;
+      let segments: TimedSegment[] = [];
+
+      try {
+        const response = await callGemini(
+          'generateContent',
+          {
+            contents: [
+              {
+                parts: [
+                  {
+                    fileData: { fileUri: watchUrl(id) },
+                    videoMetadata: {
+                      fps: FRAMES_PER_SECOND,
+                      startOffset: `${window.start}s`,
+                      ...(window.end !== null && {
+                        endOffset: `${window.end}s`,
+                      }),
+                    },
+                  },
+                  { text: hint ? `${PROMPT} ${hint}` : PROMPT },
+                ],
+              },
+            ],
+            generationConfig: {
+              temperature,
+              mediaResolution: 'MEDIA_RESOLUTION_LOW',
+              maxOutputTokens: 16000,
+            },
+          },
+          AbortSignal.any([
+            stop.signal,
+            AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, timeLeft)),
+          ])
+        );
+        httpStatus = response.status;
+
+        if (response.ok) {
+          body = (await response.json()) as GenerateContentResponse;
+          const candidate = body.candidates?.[0];
+          const text = (candidate?.content?.parts ?? [])
+            .map((part) => part.text ?? '')
+            .join('');
+          segments = parseTranscript(text);
+          if (candidate?.finishReason !== 'STOP') outcome = { kind: 'unusable' };
+          else if (!text.trim()) outcome = { kind: 'silent' };
+          else if (
+            segments.length &&
+            coversWindow(segments, window, duration)
+          ) {
+            outcome = { kind: 'good', segments };
+          } else outcome = { kind: 'unusable' };
+        } else {
+          outcome = { kind: httpStatus >= 500 ? 'transient' : 'fatal' };
+        }
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message : 'Request failed';
+        outcome = { kind: 'transient' };
+      }
+
+      const good = outcome.kind === 'good';
+      const usage = body.usageMetadata;
+      await logVideoEvent({
+        ctx,
+        stage: 'transcribe',
+        event: good ? 'completed' : 'failed',
+        msg: good ? 'gemini_window_ok' : 'gemini_window_failed',
+        provider: 'gemini',
+        attempt,
+        durationMs: Date.now() - startedAt,
+        httpStatus,
+        outputSummary: {
+          start: window.start,
+          end: window.end,
+          promptTokens: usage?.promptTokenCount ?? 0,
+          outputTokens:
+            (usage?.candidatesTokenCount ?? 0) +
+            (usage?.thoughtsTokenCount ?? 0),
+          segments: segments.length,
+          finishReason: body.candidates?.[0]?.finishReason,
+          language: detectLanguage(joinText(segments)),
+        },
+        errorCode: good
+          ? undefined
+          : httpStatus === 429
+            ? 'PROVIDER_RATE_LIMITED'
+            : 'GEMINI_FAILED',
+        errorMessage,
+      });
+      return outcome;
+    });
+
+  const toPiece = (window: TranscriptWindow, outcome: Outcome): Piece => {
+    if (outcome.kind === 'fatal') stop.abort();
+    return {
+      window,
+      segments: outcome.kind === 'good' ? outcome.segments : null,
+    };
+  };
+
+  const transcribeWindow = async (
+    window: TranscriptWindow
+  ): Promise<Piece[]> => {
+    const first = await request(window, 1);
+    if (first.kind === 'transient' && !stop.signal.aborted) {
+      await sleep(RETRY_DELAY_MS);
+      return [toPiece(window, await request(window, 2))];
+    }
+    if (first.kind === 'unusable' && !stop.signal.aborted) {
+      // Google blocks output that looks like published text (RECITATION), which happens when a lecture reads the law
+      // aloud. Shorter pieces at a higher temperature get through.
+      return Promise.all(
+        halves(window, duration).map(async (half) =>
+          toPiece(half, await request(half, 2, { temperature: 1 }))
+        )
+      );
+    }
+    return [toPiece(window, first)];
+  };
+
+  const pieces = (
+    await Promise.all(planWindows(duration).map(transcribeWindow))
+  ).flat();
+  if (stop.signal.aborted) return null;
+
+  const missingSeconds = pieces
+    .filter((piece) => !piece.segments)
+    .reduce(
+      (sum, { window }) => sum + (window.end ?? duration) - window.start,
+      0
+    );
+  if (missingSeconds > duration * MAX_MISSING_RATIO) return null;
+
+  await fixTranslatedPieces(pieces, request);
+
+  const seen = new Set<string>();
+  const segments = pieces
+    .flatMap((piece) => piece.segments ?? [])
+    .sort((a, b) => a.seconds - b.seconds)
+    .filter(({ seconds, text }) => {
+      const key = `${seconds} ${text}`;
+      return !seen.has(key) && seen.add(key);
+    });
+  if (segments.length < MIN_SEGMENTS) return null;
+
+  const holes = pieces
+    .filter((piece) => !piece.segments)
+    .map(({ window }) => ({
+      time: formatTime(window.start),
+      seconds: window.start,
+      text: HOLE_TEXT,
+    }));
+
+  return {
+    text: joinText(segments),
+    segments: [...segments, ...holes]
+      .sort((a, b) => a.seconds - b.seconds)
+      .map(({ time, text }) => ({ time, text })),
+    provider: 'gemini',
+    duration,
+  };
+}
+
+/** The model sometimes answers one window in English. Ask again once, naming the language of the other windows. */
+async function fixTranslatedPieces(
+  pieces: Piece[],
+  request: (
+    window: TranscriptWindow,
+    attempt: 2,
+    options: { hint: string }
+  ) => Promise<Outcome>
+): Promise<void> {
+  const languages = pieces.map((piece) =>
+    piece.segments ? detectLanguage(joinText(piece.segments)) : null
+  );
+  const known = languages.filter((language) => language !== null);
+  const main = (Object.keys(LANGUAGE_NAMES) as Language[]).find(
+    (code) => known.filter((language) => language === code).length * 2 > known.length
+  );
+  if (!main) return;
+
+  await Promise.all(
+    pieces.map(async (piece, index) => {
+      if (languages[index] === null || languages[index] === main) return;
+      const outcome = await request(piece.window, 2, {
+        hint: `The speaker talks in ${LANGUAGE_NAMES[main]}.`,
+      });
+      if (outcome.kind === 'good') piece.segments = outcome.segments;
+    })
+  );
+}

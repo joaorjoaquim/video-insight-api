@@ -2,7 +2,7 @@
 
 ## What This Is
 
-Fastify v5 + TypeScript REST API for SummaryVideos. Handles auth, video processing pipeline (download → transcribe → AI analysis), and a credit-based billing system. Deployed on Vercel (serverless) and Docker.
+Fastify v5 + TypeScript REST API for SummaryVideos. Handles auth, video processing pipeline (transcribe from the public URL → AI analysis), and a credit-based billing system. Deployed on Vercel (serverless) and Docker.
 
 ---
 
@@ -17,7 +17,8 @@ Fastify v5 + TypeScript REST API for SummaryVideos. Handles auth, video processi
 | Cache | Redis (Upstash) |
 | Auth | @fastify/jwt + bcrypt |
 | Validation | @sinclair/typebox |
-| AI | OpenAI GPT-4 |
+| Transcription | Gemini reading the YouTube URL, Supadata captions as fallback |
+| AI | OpenAI gpt-4o-mini |
 | Deployment | Vercel serverless + Docker |
 
 ---
@@ -45,13 +46,16 @@ src/
 │   ├── promo-code.repository.ts
 │   └── promo-code-redemption.repository.ts
 ├── lib/
+│   ├── claim-video.ts                    # Conditional UPDATEs that move a video from one stage to the next
+│   ├── fail-video.ts                     # Failure + refund in one transaction
 │   └── secure-compare.ts                 # crypto.timingSafeEqual wrapper (SHA-256 hashed)
 ├── services/
 │   ├── user.service.ts                   # User CRUD, OAuth user creation/update, referral code generation
 │   ├── credit.service.ts                 # grantCredits (admin), grantCreditsInternal, deduct, history
 │   ├── oauth.service.ts                  # Google + Discord + GitHub OAuth flows
 │   ├── video.service.ts                  # Video CRUD, status management
-│   ├── video-pipeline.service.ts         # Orchestrate download → transcribe → analyze + referral trigger
+│   ├── video-pipeline.service.ts         # Step A (transcript), step B (analysis), job polling, reaper, referral trigger
+│   ├── transcript-providers/             # gemini, supadata, videodowncut (flag), daily cap, YouTube URL parsing
 │   ├── video-ai.service.ts               # OpenAI integration
 │   ├── github.service.ts                 # GitHub API: verify star/fork, pagination, reward amounts
 │   ├── promo.service.ts                  # Promo code redemption (DB transaction), admin create/list
@@ -120,11 +124,28 @@ Cron routes: `Authorization: Bearer <CRON_SECRET>` header (Vercel injects automa
 
 ---
 
+## Video Pipeline
+
+`pending → transcribing → completed | failed`; `lastStage` tells where a `transcribing` video is: `transcribe`, `job` (queued at a provider), `transcribed`, `ai`, `reaped`.
+
+1. **Step A** (`startVideoDownload`, in background after `POST /video` or the first status poll): oEmbed title → free token count for the duration → limits → Gemini in parallel 5-min windows → Supadata captions → VideoDownCut only with `VDC_ENABLED=true`. Ends in `transcribed`, `job` or `failed`.
+2. **Step B** (`startAnalysis`, started by the next status poll): OpenAI analysis. If it fails or runs out of time the video completes with the transcript only (`meta.insightsStatus = 'degraded'`).
+
+Rules that keep it correct:
+- Only `lib/claim-video.ts` and `lib/fail-video.ts` move a video between stages. Each is a conditional UPDATE; whoever gets `false` stops. Nothing else writes `status` or `lastStage`.
+- `failVideo` refunds inside the same transaction and ignores finished videos. Completion never debits and never changes the ledger amount: the 5 credits of the submission are the price.
+- A video untouched for 15 min (30 with a queued job) was abandoned by a killed function; the next poll settles it (`reapVideo`).
+- `GEMINI_DAILY_MINUTES_CAP` is reserved in `video_processing_logs` before any paid call. No stored reservation, no call.
+- A Gemini window gets one second attempt. `RECITATION` (the filter that blocks law read aloud) goes again as two halves. What still fails shows as `[trecho sem transcrição]`, up to 10% of the video.
+- Both steps must fit `maxDuration` (300 s, `vercel.json`).
+
+---
+
 ## Credit System
 
 - Default credits on signup: 100
 - Weekly restore floor: `WEEKLY_CREDIT_FLOOR` env var (default 100) — users below floor get topped up, users above are untouched
-- Credit cost: ~5 (short video), ~8 (medium), ~12–15 (long)
+- Credit cost: 5 per video, debited at submission, refunded on failure
 - GitHub star reward: 5 credits per repo | fork reward: 10 credits per repo (4 claims max per user)
 - Referral signup bonus: 10 credits for new user | referrer earns 5 credits after referee's first completed video
 - `CreditTransaction.type`: `PURCHASE | SPEND | REFUND | ADMIN_GRANT | ADMIN_DEDUCT | REFERRAL_REWARD`
@@ -206,6 +227,8 @@ CRON_SECRET=
 WEEKLY_CREDIT_FLOOR=100
 ```
 
+Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMINI_DAILY_MINUTES_CAP`, `VDC_ENABLED`, `SUPADATA_API_KEY`.
+
 ---
 
 ## Known Bugs
@@ -218,7 +241,7 @@ WEEKLY_CREDIT_FLOOR=100
 ### ✅ Fixed: Credit estimation is hardcoded at 5
 **File:** `src/services/video-pipeline.service.ts` line ~36  
 **Issue:** `const estimatedCredits = 5` — all videos cost 5 credits regardless of duration. CLAUDE.md documents 5 (short) / 8 (medium) / 12–15 (long). Long videos are underpriced; short videos may be overpriced.  
-**Fix:** Added `estimateCreditsFromDuration()` helper function that computes credits dynamically: <10 min = 5, 10–30 min = 8, >30 min = 12. Replaces hardcoded line with call to helper. Duration is unavailable at submission time, so defaults to 5 credits initially; will be recalculated after transcription completes.
+**Fix:** Added `estimateCreditsFromDuration()` helper function that computes credits dynamically: <10 min = 5, 10–30 min = 8, >30 min = 12. Duration is unavailable at submission time, so every video costs 5 until the price is defined by minutes. The later "recalculation" only rewrote the ledger, never the balance, and was removed.
 
 ### ✅ Fixed: GitHub claim allows arbitrary username override
 **File:** `src/controllers/github-claim.controller.ts`  

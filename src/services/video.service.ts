@@ -9,15 +9,14 @@ export {
   getVideosCountByUserId,
   updateVideo,
   startVideoDownload,
-  startTranscription,
-  checkTranscriptionStatus,
-  processVideo,
+  startAnalysis,
+  reapVideo,
+  pollJob,
   getFailedVideos,
 } from './video-pipeline.service';
 
 export {
   formatRawTranscription,
-  calculateCreditsFromTokens,
   generateAIInsights,
 } from './video-ai.service';
 

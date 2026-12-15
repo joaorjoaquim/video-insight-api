@@ -3,7 +3,22 @@ import logger from '../config/logger';
 import { logVideoEvent } from '../lib/log-video-event';
 import type { VideoPipelineContext } from '../lib/video-types';
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+  timeout: 25_000,
+  maxRetries: 1,
+});
+
+const PARALLEL_CHUNKS = 4;
+
+/** Request options that stop at the deadline. Throws once it has passed, so retry loops end too. */
+function within(deadline?: number): { signal?: AbortSignal } {
+  if (!deadline) return {};
+  const timeLeft = deadline - Date.now();
+  if (timeLeft <= 0) throw new Error('AI analysis deadline exceeded');
+  return { signal: AbortSignal.timeout(timeLeft) };
+}
+
 // Helper function to count tokens (rough estimation)
 function estimateTokenCount(text: string): number {
   // Rough estimation: 1 token ≈ 4 characters for English text
@@ -50,26 +65,10 @@ function splitTextIntoChunks(text: string, maxTokens: number = 500): string[] {
   return chunks;
 }
 
-// Calculate credits based on tokens used
-export function calculateCreditsFromTokens(tokensUsed: number): number {
-  // Base cost for video download and transcription services
-  const baseServiceCost = 2; // 2 credits for download + transcription
-
-  // OpenAI token cost (proportional to tokens used)
-  // Using a reasonable rate: 1 credit per 500 tokens
-  const tokenCredits = Math.ceil(tokensUsed / 500);
-
-  // Total credits (base service cost + token cost)
-  const totalCredits = baseServiceCost + tokenCredits;
-
-  // Apply min/max constraints
-  const minCredits = 3;
-  const maxCredits = 10;
-
-  return Math.max(minCredits, Math.min(maxCredits, totalCredits));
-}
-
-export async function generateAIInsights(transcription: string, ctx?: VideoPipelineContext
+export async function generateAIInsights(
+  transcription: string,
+  ctx?: VideoPipelineContext,
+  deadline?: number
 ): Promise<{ dashboard: any; tokensUsed: number }> {
   const startTime = Date.now();
   const requestId = `ai_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
@@ -87,7 +86,7 @@ export async function generateAIInsights(transcription: string, ctx?: VideoPipel
       requestId,
     }, `[AI_INSIGHTS] Step 0: Detecting language`);
 
-    const language = await detectLanguage(transcription);
+    const language = await detectLanguage(transcription, deadline);
     const languagePrompts = getLanguagePrompts(language);
 
     logger.info({
@@ -130,7 +129,8 @@ export async function generateAIInsights(transcription: string, ctx?: VideoPipel
     const allResults = await processAllChunksWithRetry(
       chunks,
       requestId,
-      languagePrompts
+      languagePrompts,
+      deadline
     );
     totalTokensUsed = allResults.totalTokensUsed;
 
@@ -217,16 +217,16 @@ function createRobustChunks(text: string, maxTokens: number = 1500): string[] {
 }
 
 // Helper function to process all chunks with retry logic
-async function processAllChunksWithRetry(
+export async function processAllChunksWithRetry(
   chunks: string[],
   requestId: string,
   prompts: {
     system: string;
     user: (chunk: string, chunkIndex: number) => string;
   },
+  deadline?: number,
   maxRetries: number = 3
 ): Promise<{ results: any[]; totalTokensUsed: number }> {
-  const results: any[] = [];
   let totalTokensUsed = 0;
   let currentChunks = [...chunks];
 
@@ -237,28 +237,39 @@ async function processAllChunksWithRetry(
         chunksToProcess: currentChunks.length,
       }, `[AI_INSIGHTS] Processing attempt ${attempt}/${maxRetries}`);
 
-      for (let i = 0; i < currentChunks.length; i++) {
-        const chunk = currentChunks[i];
-        const chunkResult = await processChunkWithRetry(
-          chunk,
-          i + 1,
-          requestId,
-          prompts
+      const results: any[] = [];
+      for (let i = 0; i < currentChunks.length; i += PARALLEL_CHUNKS) {
+        const settled = await Promise.allSettled(
+          currentChunks
+            .slice(i, i + PARALLEL_CHUNKS)
+            .map((chunk, offset) =>
+              processChunkWithRetry(
+                chunk,
+                i + offset + 1,
+                requestId,
+                prompts,
+                deadline
+              )
+            )
         );
-
-        results.push(chunkResult.result);
-        totalTokensUsed += chunkResult.tokensUsed;
-
-        logger.info(
-          `[AI_INSIGHTS] Chunk ${i + 1}/${currentChunks.length} processed`,
-          {
-            requestId,
-            chunkIndex: i + 1,
-            tokensUsed: chunkResult.tokensUsed,
-            totalTokensUsed,
-            timestamp: new Date().toISOString(),
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled') {
+            results.push(outcome.value.result);
+            totalTokensUsed += outcome.value.tokensUsed;
           }
+        }
+        const failure = settled.find(
+          (outcome): outcome is PromiseRejectedResult =>
+            outcome.status === 'rejected'
         );
+        if (failure) throw failure.reason;
+
+        logger.info({
+          requestId,
+          chunksProcessed: results.length,
+          chunksTotal: currentChunks.length,
+          totalTokensUsed,
+        }, `[AI_INSIGHTS] Chunks processed`);
       }
 
       // If we get here, all chunks processed successfully
@@ -269,7 +280,7 @@ async function processAllChunksWithRetry(
         error: error instanceof Error ? error.message : 'Unknown error',
       }, `[AI_INSIGHTS] Attempt ${attempt} failed`);
 
-      if (attempt === maxRetries) {
+      if (attempt === maxRetries || (deadline && Date.now() >= deadline)) {
         throw error;
       }
 
@@ -329,6 +340,7 @@ async function processChunkWithRetry(
     system: string;
     user: (chunk: string, chunkIndex: number) => string;
   },
+  deadline?: number,
   maxRetries: number = 3
 ): Promise<{ result: any; tokensUsed: number }> {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -347,7 +359,7 @@ async function processChunkWithRetry(
         ],
         temperature: 0.2,
         max_tokens: 1500, // Conservative
-      });
+      }, within(deadline));
 
       const tokensUsed = completion.usage?.total_tokens || 0;
       const response = completion.choices[0]?.message?.content;
@@ -456,7 +468,7 @@ async function processChunkWithRetry(
         }
       );
 
-      if (attempt === maxRetries) {
+      if (attempt === maxRetries || (deadline && Date.now() >= deadline)) {
         throw error;
       }
 
@@ -787,7 +799,10 @@ export function formatRawTranscription(
 }
 
 // Helper function to detect language from text
-async function detectLanguage(text: string): Promise<string> {
+async function detectLanguage(
+  text: string,
+  deadline?: number
+): Promise<string> {
   try {
     const completion = await openai.chat.completions.create({
       model: 'gpt-4o-mini',
@@ -804,7 +819,7 @@ async function detectLanguage(text: string): Promise<string> {
       ],
       temperature: 0,
       max_tokens: 10,
-    });
+    }, within(deadline));
 
     const language = completion.choices[0]?.message?.content?.trim() || 'en';
     logger.info({

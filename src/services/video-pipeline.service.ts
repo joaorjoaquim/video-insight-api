@@ -3,25 +3,41 @@ import { UserRepository } from '../repositories/user.repository';
 import { VideoEntity } from '../entities/Video';
 import { CreditTransactionRepository } from '../repositories/credit-transaction.repository';
 import { TransactionType } from '../entities/CreditTransaction';
-import { spendCredits, refundCredits, grantCreditsInternal } from './credit.service';
+import { maxVideoMinutes } from '../config/pipeline-limits';
+import { spendCredits, grantCreditsInternal } from './credit.service';
+import {
+  claimForAnalysis,
+  claimForTranscription,
+  claimStale,
+  completeVideo,
+  saveTranscript,
+  storeJob,
+} from '../lib/claim-video';
 import { generateCorrelationId } from '../lib/generate-correlation-id';
 import { buildPipelineContext, failVideo } from '../lib/fail-video';
 import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
 import type { VideoPipelineContext } from '../lib/video-types';
 import {
-  vdcDownloadVideo,
-  vdcRequestTranscription,
-  vdcCheckTranscriptionStatusOnce,
+  estimateDuration,
+  extractYouTubeId,
+  geminiTranscript,
   mapVdcStatusToTranscript,
-  fetchTranscriptWithFallback,
-  failTranscriptExhausted,
+  pollSupadataJob,
+  reserveDailyMinutes,
+  supadataCaptions,
+  vdcCheckTranscriptionStatusOnce,
+  vdcDownloadVideo,
+  vdcEnabled,
+  vdcRequestTranscription,
+  youtubeOEmbed,
+  type TranscriptResult,
 } from './transcript-providers';
-import {
-  generateAIInsights,
-  formatRawTranscription,
-  calculateCreditsFromTokens,
-} from './video-ai.service';
+import { generateAIInsights, formatRawTranscription } from './video-ai.service';
+
+// Both steps run inside one 300 s function (vercel.json), so each leaves room for the calls that follow it.
+const GEMINI_BUDGET_MS = 150_000;
+const ANALYSIS_BUDGET_MS = 120_000;
 
 export async function createVideo(
   videoData: Partial<VideoEntity>
@@ -41,8 +57,7 @@ export async function createVideoWithCredits(
   videoData: Partial<VideoEntity>,
   userId: number
 ): Promise<{ success: boolean; video?: VideoEntity; message?: string }> {
-  // Duration is not yet available at submission time (populated during download stage)
-  // so we default to 5 credits. Will be recalculated after transcription completes.
+  // The duration is only known after submission, so the price is the 5-credit default.
   const estimatedCredits = estimateCreditsFromDuration(videoData.duration as number | undefined);
   const user = await UserRepository.findOne({ where: { id: userId } });
   if (!user || user.credits < estimatedCredits) {
@@ -137,307 +152,303 @@ async function runInContext<T>(
   return runWithVideoContext(ctx, () => fn(ctx, video));
 }
 
+/** Step A: from a submitted URL to a saved transcript, a queued provider job or a refunded failure. */
 export async function startVideoDownload(videoId: number): Promise<void> {
-  await runInContext(videoId, async (ctx, video) => {
-    await incrementAttempt(videoId);
-    await logVideoEvent({
-      ctx,
-      stage: 'download',
-      event: 'started',
-      msg: 'download_pipeline_started',
+  if (!(await claimForTranscription(videoId))) return;
+
+  await runInContext(videoId, async (ctx) => {
+    try {
+      await incrementAttempt(videoId);
+      await logVideoEvent({
+        ctx,
+        stage: 'transcribe',
+        event: 'started',
+        msg: 'download_pipeline_started',
+      });
+      await transcribeVideo(ctx);
+    } catch (error) {
+      await logVideoEvent({
+        ctx,
+        stage: 'transcribe',
+        event: 'failed',
+        msg: 'transcription_step_error',
+        errorCode: 'UNKNOWN',
+        errorMessage: error instanceof Error ? error.message : 'Unknown error',
+      });
+      await failVideo(ctx, {
+        stage: 'transcribe',
+        code: 'UNKNOWN',
+        message: 'Processing failed',
+      });
+    }
+  });
+}
+
+async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
+  const geminiDeadline = Date.now() + GEMINI_BUDGET_MS;
+  const youtubeId = extractYouTubeId(ctx.videoUrl);
+  let transcript: TranscriptResult | null = null;
+  let duration: number | undefined;
+  let capReached = false;
+
+  if (youtubeId) {
+    const page = await youtubeOEmbed(youtubeId);
+    await updateVideo(ctx.videoId, {
+      videoId: youtubeId,
+      ...(page.title && { title: page.title }),
+      ...(page.thumbnail && { thumbnail: page.thumbnail }),
     });
 
-    if (video.status !== 'pending') {
+    const estimate = await estimateDuration(youtubeId);
+    if (estimate.ok === true) {
+      duration = estimate.seconds;
+      await updateVideo(ctx.videoId, { duration });
+      if (duration > maxVideoMinutes() * 60) return failTooLong(ctx);
+
+      const reserved = await tryReserve(ctx, duration);
+      capReached = reserved === false;
+      if (reserved) {
+        transcript = await geminiTranscript(
+          ctx,
+          youtubeId,
+          duration,
+          geminiDeadline
+        );
+      }
+    } else if (
+      // Google answers the same 400 for a missing video and for a bad key of ours; YouTube settles which one it is.
+      estimate.reason === 'rejected' &&
+      [400, 403, 404].includes(page.status)
+    ) {
+      await failVideo(ctx, {
+        stage: 'transcribe',
+        code: 'VIDEO_INACCESSIBLE',
+        message: 'Video is private, removed or unavailable',
+      });
       return;
     }
+  }
 
-    try {
-      const downloadResponse = await vdcDownloadVideo(ctx, video.videoUrl);
-
-      if (!downloadResponse.success || !downloadResponse.data) {
-        await logVideoEvent({
-          ctx,
-          stage: 'download',
-          event: 'failed',
-          msg: 'vdc_download_failed_trying_fallback',
-        });
-
-        const fallback = await fetchTranscriptWithFallback(ctx);
-        if (fallback && 'pending' in fallback) {
-          await updateVideo(videoId, {
-            supadataJobId: fallback.jobId,
-            processingProvider: 'supadata',
-            status: 'transcribing',
-          });
-          return;
-        }
-        if (fallback && 'text' in fallback) {
-          await updateVideo(videoId, {
-            title: fallback.title ?? video.title,
-            duration: fallback.duration,
-            thumbnail: fallback.thumbnail,
-            processingProvider: fallback.provider,
-            status: 'transcribing',
-          });
-          await completeWithTranscript(
-            videoId, ctx, fallback.text, fallback.provider,
-            fallback.segments,
-            fallback.duration ?? (typeof video.duration === 'number' ? video.duration : undefined)
-          );
-          return;
-        }
-
-        await failVideo(ctx, {
-          stage: 'download',
-          code: 'VDC_DOWNLOAD_FAILED',
-          message: 'Failed to download video',
-        });
-        throw new Error('Failed to download video');
-      }
-
-      await updateVideo(videoId, {
-        videoId: downloadResponse.data.videoId,
-        title: downloadResponse.data.title,
-        duration: downloadResponse.data.duration,
-        thumbnail: downloadResponse.data.thumbnail,
-        downloadUrl: downloadResponse.data.downloadUrl,
-        processingProvider: 'videodowncut',
-        status: 'downloaded',
-        lastStage: 'download',
+  if (!transcript) {
+    const captions = await supadataCaptions(ctx);
+    if (captions && 'jobId' in captions) {
+      await storeJob(ctx.videoId, {
+        processingProvider: 'supadata',
+        supadataJobId: captions.jobId,
       });
-    } catch (error) {
-      const freshVideo = await getVideoById(videoId);
-      if (freshVideo?.status !== 'failed') {
-        const fallback = await fetchTranscriptWithFallback(ctx);
-        if (fallback && 'pending' in fallback) {
-          await updateVideo(videoId, {
-            supadataJobId: fallback.jobId,
-            processingProvider: 'supadata',
-            status: 'transcribing',
-          });
-          return;
-        }
-        if (fallback && 'text' in fallback) {
-          await updateVideo(videoId, {
-            processingProvider: fallback.provider,
-            status: 'transcribing',
-          });
-          await completeWithTranscript(
-            videoId, ctx, fallback.text, fallback.provider,
-            fallback.segments,
-            typeof video.duration === 'number' ? video.duration : undefined
-          );
-          return;
-        }
-        await failVideo(ctx, {
-          stage: 'download',
-          code: 'VDC_DOWNLOAD_FAILED',
-          message:
-            error instanceof Error ? error.message : 'Download failed',
-        });
-      }
-      throw error;
+      return;
     }
-  });
-}
+    if (captions && 'text' in captions) transcript = captions;
+  }
 
-export async function startTranscription(videoId: number): Promise<void> {
-  await runInContext(videoId, async (ctx, video) => {
-    await incrementAttempt(videoId);
+  if (transcript) return keepTranscript(ctx, transcript, duration);
+  if (vdcEnabled() && (await startVdcJob(ctx))) return;
 
-    if (video.status !== 'downloaded' || !video.videoId) {
-      throw new Error('Video not found or not downloaded');
-    }
-
-    try {
-      const transcriptionResponse = await vdcRequestTranscription(
-        ctx,
-        video.videoId,
-        null
-      );
-
-      if (!transcriptionResponse.success || !transcriptionResponse.data) {
-        const fallback = await fetchTranscriptWithFallback(ctx);
-        if (fallback && 'pending' in fallback) {
-          await updateVideo(videoId, {
-            supadataJobId: fallback.jobId,
-            processingProvider: 'supadata',
-            status: 'transcribing',
-          });
-          return;
-        }
-        if (fallback && 'text' in fallback) {
-          await completeWithTranscript(
-            videoId, ctx, fallback.text, fallback.provider,
-            fallback.segments,
-            typeof video.duration === 'number' ? video.duration : undefined
-          );
-          return;
-        }
-        await failVideo(ctx, {
+  await failVideo(
+    ctx,
+    capReached
+      ? {
           stage: 'transcribe',
-          code: 'VDC_TRANSCRIBE_FAILED',
-          message: 'Failed to request transcription',
-        });
-        throw new Error('Failed to request transcription');
-      }
-
-      await updateVideo(videoId, {
-        transcriptionId: transcriptionResponse.data.transcriptionId,
-        status: 'transcribing',
-        lastStage: 'transcribe',
-      });
-    } catch (error) {
-      const fallback = await fetchTranscriptWithFallback(ctx);
-      if (fallback && 'pending' in fallback) {
-        await updateVideo(videoId, {
-          supadataJobId: fallback.jobId,
-          processingProvider: 'supadata',
-          status: 'transcribing',
-        });
-        return;
-      }
-      if (fallback && 'text' in fallback) {
-        await completeWithTranscript(
-          videoId, ctx, fallback.text, fallback.provider,
-          fallback.segments,
-          typeof video.duration === 'number' ? video.duration : undefined
-        );
-        return;
-      }
-      await failVideo(ctx, {
-        stage: 'transcribe',
-        code: 'VDC_TRANSCRIBE_FAILED',
-        message:
-          error instanceof Error ? error.message : 'Transcription request failed',
-      });
-      throw error;
-    }
-  });
+          code: 'DAILY_CAP_REACHED',
+          message: 'Daily processing limit reached, try again tomorrow',
+        }
+      : {
+          stage: 'transcribe',
+          code: 'ALL_TRANSCRIPT_PROVIDERS_FAILED',
+          message: 'No transcript could be generated',
+        }
+  );
 }
 
-export async function checkTranscriptionStatus(
-  videoId: number
-): Promise<{ status: string; dashboard?: unknown }> {
-  return runInContext(videoId, async (ctx, video) => {
-    if (!video.transcriptionId && !video.supadataJobId) {
-      if (video.status === 'downloaded') {
-        await startTranscription(videoId);
-        return { status: 'transcribing' };
-      }
-      throw new Error('Video not found or transcription not started');
-    }
-
-    if (video.supadataJobId) {
-      const jobResult = await fetchTranscriptWithFallback(
-        ctx,
-        video.supadataJobId
-      );
-      if (jobResult && 'pending' in jobResult) {
-        return { status: 'transcribing' };
-      }
-      if (jobResult && 'text' in jobResult) {
-        return completeWithTranscript(
-          videoId, ctx, jobResult.text, jobResult.provider,
-          jobResult.segments,
-          typeof video.duration === 'number' ? video.duration : undefined
-        );
-      }
-      await failTranscriptExhausted(ctx);
-      return { status: 'failed' };
-    }
-
-    if (!video.transcriptionId) {
-      throw new Error('Video not found or transcription not started');
-    }
-
-    const statusData = await vdcCheckTranscriptionStatusOnce(
-      ctx,
-      video.transcriptionId
-    );
-
-    const transcript = mapVdcStatusToTranscript(statusData);
-    if (transcript?.text) {
-      return completeWithTranscript(
-        videoId, ctx, transcript.text, 'videodowncut',
-        transcript.segments,
-        typeof video.duration === 'number' ? video.duration : undefined
-      );
-    }
-
-    if (statusData.success && statusData.data?.status === 'failed') {
-      const fallback = await fetchTranscriptWithFallback(ctx);
-      if (fallback && 'text' in fallback) {
-        return completeWithTranscript(
-          videoId, ctx, fallback.text, fallback.provider,
-          fallback.segments,
-          typeof video.duration === 'number' ? video.duration : undefined
-        );
-      }
-      if (fallback && 'pending' in fallback) {
-        await updateVideo(videoId, {
-          supadataJobId: fallback.jobId,
-          processingProvider: 'supadata',
-        });
-        return { status: 'transcribing' };
-      }
-      await failVideo(ctx, {
-        stage: 'transcribe',
-        code: 'VDC_SERVICE_FAILED',
-        message: 'Transcription failed at service level',
-      });
-      return { status: 'failed' };
-    }
-
-    return { status: 'transcribing' };
-  });
-}
-
-async function completeWithTranscript(
-  videoId: number,
+/** `null` means the reservation could not be stored, so nothing paid may run. */
+async function tryReserve(
   ctx: VideoPipelineContext,
-  transcription: string,
-  provider: string,
-  segments?: Array<{ time: string; text: string }>,
-  durationSeconds?: number
-): Promise<{ status: string; dashboard?: unknown }> {
-  const fullTranscript = segments?.length
-    ? segments
-    : formatRawTranscription(transcription, durationSeconds);
-  let aiDashboard: Record<string, unknown> = {};
-  let tokensUsed = 0;
-  let insightsStatus: 'complete' | 'degraded' = 'complete';
-
+  seconds: number
+): Promise<boolean | null> {
   try {
-    const aiResult = await generateAIInsights(transcription, ctx);
-    aiDashboard = aiResult.dashboard;
-    tokensUsed = aiResult.tokensUsed;
-  } catch (aiError) {
-    insightsStatus = 'degraded';
+    return await reserveDailyMinutes(ctx, seconds);
+  } catch (error) {
+    await logVideoEvent({
+      ctx,
+      stage: 'transcribe',
+      event: 'failed',
+      msg: 'gemini_reservation_failed',
+      provider: 'gemini',
+      errorMessage: error instanceof Error ? error.message : 'Unknown error',
+    });
+    return null;
+  }
+}
+
+async function failTooLong(ctx: VideoPipelineContext): Promise<void> {
+  await failVideo(ctx, {
+    stage: 'transcribe',
+    code: 'VIDEO_TOO_LONG',
+    message: `Video is longer than the ${maxVideoMinutes()} minute limit`,
+    onlyIfWaiting: true,
+  });
+}
+
+function toSeconds(time: string): number {
+  const [minutes, seconds] = time.split(':').map(Number);
+  return minutes * 60 + seconds;
+}
+
+async function keepTranscript(
+  ctx: VideoPipelineContext,
+  transcript: TranscriptResult,
+  knownDuration?: number
+): Promise<void> {
+  const duration = transcript.duration ?? knownDuration;
+  const segments = transcript.segments?.length
+    ? transcript.segments
+    : formatRawTranscription(transcript.text, duration);
+
+  // Providers other than Gemini do not tell the duration beforehand; the last line does.
+  const lastSegment = segments[segments.length - 1];
+  if (lastSegment && toSeconds(lastSegment.time) > maxVideoMinutes() * 60) {
+    return failTooLong(ctx);
+  }
+
+  const saved = await saveTranscript(ctx.videoId, {
+    text: transcript.text,
+    segments,
+    provider: transcript.provider,
+    duration,
+  });
+  if (!saved) return;
+
+  await logVideoEvent({
+    ctx,
+    stage: 'transcribe',
+    event: 'completed',
+    msg: 'transcript_saved',
+    provider: transcript.provider,
+    outputSummary: {
+      segments: segments.length,
+      textLength: transcript.text.length,
+    },
+  });
+}
+
+async function startVdcJob(ctx: VideoPipelineContext): Promise<boolean> {
+  const download = await vdcDownloadVideo(ctx, ctx.videoUrl).catch(() => null);
+  if (!download?.success || !download.data) return false;
+
+  const { videoId, title, duration, thumbnail, downloadUrl } = download.data;
+  await updateVideo(ctx.videoId, { title, duration, thumbnail, downloadUrl });
+
+  const job = await vdcRequestTranscription(ctx, videoId, null).catch(() => null);
+  if (!job?.success || !job.data) return false;
+
+  return storeJob(ctx.videoId, {
+    processingProvider: 'videodowncut',
+    transcriptionId: job.data.transcriptionId,
+  });
+}
+
+/** One check of a transcript queued at Supadata or VideoDownCut. */
+export async function pollJob(videoId: number): Promise<void> {
+  await runInContext(videoId, async (ctx, video) => {
+    const result = video.supadataJobId
+      ? await pollSupadataJob(ctx, video.supadataJobId)
+      : await pollVdcJob(ctx, video.transcriptionId);
+
+    if (result === 'pending') return;
+    if (result === 'failed') {
+      await failVideo(ctx, {
+        stage: 'transcribe',
+        code: 'ALL_TRANSCRIPT_PROVIDERS_FAILED',
+        message: 'No transcript could be generated',
+        onlyIfWaiting: true,
+      });
+      return;
+    }
+    await keepTranscript(ctx, result, video.duration ?? undefined);
+  });
+}
+
+async function pollVdcJob(
+  ctx: VideoPipelineContext,
+  transcriptionId: string
+): Promise<TranscriptResult | 'pending' | 'failed'> {
+  const status = await vdcCheckTranscriptionStatusOnce(ctx, transcriptionId);
+  const transcript = mapVdcStatusToTranscript(status);
+  if (transcript) return transcript;
+  return status.data?.status === 'failed' ? 'failed' : 'pending';
+}
+
+/** Step B: from a saved transcript to the finished video. */
+export async function startAnalysis(videoId: number): Promise<void> {
+  if (!(await claimForAnalysis(videoId))) return;
+
+  await runInContext(videoId, async (ctx, video) => {
     await logVideoEvent({
       ctx,
       stage: 'ai',
-      event: 'failed',
-      msg: 'openai_insights_failed_degraded_complete',
-      errorMessage:
-        aiError instanceof Error ? aiError.message : 'AI processing failed',
-      errorCode: 'OPENAI_FAILED',
+      event: 'started',
+      msg: 'analysis_started',
     });
+    await completeWithTranscript(ctx, video);
+  });
+}
+
+/**
+ * Settles a video abandoned by a killed function. Returns false when it is not stale. The claim comes first because
+ * runInContext may write the row, which would make it look fresh.
+ */
+export async function reapVideo(videoId: number): Promise<boolean> {
+  if (!(await claimStale(videoId))) return false;
+
+  await runInContext(videoId, async (ctx, video) => {
+    if (video.transcription) {
+      await completeWithTranscript(ctx, video, { skipAi: true });
+      return;
+    }
+    await failVideo(ctx, {
+      stage: 'poll',
+      code: 'PROCESSING_TIMEOUT',
+      message: 'Processing timed out',
+    });
+  });
+  return true;
+}
+
+async function completeWithTranscript(
+  ctx: VideoPipelineContext,
+  video: VideoEntity,
+  { skipAi = false } = {}
+): Promise<void> {
+  const videoId = video.id;
+  const provider = video.processingProvider;
+  let aiDashboard: Record<string, unknown> = {};
+  let tokensUsed = 0;
+  let insightsStatus: 'complete' | 'degraded' = 'degraded';
+
+  if (!skipAi) {
+    try {
+      const aiResult = await generateAIInsights(
+        video.transcription,
+        ctx,
+        Date.now() + ANALYSIS_BUDGET_MS
+      );
+      aiDashboard = aiResult.dashboard;
+      tokensUsed = aiResult.tokensUsed;
+      insightsStatus = 'complete';
+    } catch (aiError) {
+      await logVideoEvent({
+        ctx,
+        stage: 'ai',
+        event: 'failed',
+        msg: 'openai_insights_failed_degraded_complete',
+        errorMessage:
+          aiError instanceof Error ? aiError.message : 'AI processing failed',
+        errorCode: 'OPENAI_FAILED',
+      });
+    }
   }
 
-  const completeDashboard = {
-    ...aiDashboard,
-    transcript: fullTranscript,
-    meta: {
-      correlationId: ctx.correlationId,
-      insightsStatus,
-      transcriptProvider: provider,
-    },
-  };
-
-  const finalCreditsCost = calculateCreditsFromTokens(tokensUsed);
-
-  const initialTransaction = await CreditTransactionRepository.findOne({
+  const submission = await CreditTransactionRepository.findOne({
     where: {
       userId: ctx.userId,
       referenceId: videoId.toString(),
@@ -446,46 +457,33 @@ async function completeWithTranscript(
     order: { createdAt: 'DESC' },
   });
 
-  if (initialTransaction) {
-    await CreditTransactionRepository.update(initialTransaction.id, {
-      amount: -finalCreditsCost,
-      description: `AI video analysis (${tokensUsed} tokens)`,
-      referenceType: 'video_ai_processing',
-      tokensUsed,
-    });
-  } else {
-    const creditSpent = await spendCredits({
-      userId: ctx.userId,
-      amount: finalCreditsCost,
-      description: `AI video analysis (${tokensUsed} tokens)`,
-      referenceId: videoId.toString(),
-      referenceType: 'video_ai_processing',
-      tokensUsed,
-      videoId,
-    });
-    if (!creditSpent) {
-      await failVideo(ctx, {
-        stage: 'credits',
-        code: 'INSUFFICIENT_CREDITS',
-        message: 'Insufficient credits for AI processing',
-        refund: true,
-      });
-      return { status: 'failed' };
-    }
-  }
-
-  await updateVideo(videoId, {
-    transcription,
-    dashboard: completeDashboard,
+  const completed = await completeVideo(videoId, {
+    dashboard: {
+      ...aiDashboard,
+      transcript: video.dashboard?.transcript ?? [],
+      meta: {
+        correlationId: ctx.correlationId,
+        insightsStatus,
+        transcriptProvider: provider,
+      },
+    },
     tokensUsed,
-    creditsCost: finalCreditsCost,
-    processingProvider: provider,
-    status: 'completed',
-    lastStage: 'ai',
+    creditsCost: submission ? Math.abs(submission.amount) : video.creditsCost,
     failureStage: null,
     failureCode: null,
     errorMessage: null,
   });
+  if (!completed) return;
+
+  // The credits debited at submission are the price. Changing the amount here would leave the ledger out of step with
+  // the balance, which only ever lost the submission's debit.
+  if (submission) {
+    await CreditTransactionRepository.update(submission.id, {
+      description: `AI video analysis (${tokensUsed} tokens)`,
+      referenceType: 'video_ai_processing',
+      tokensUsed,
+    });
+  }
 
   await logVideoEvent({
     ctx,
@@ -493,58 +491,14 @@ async function completeWithTranscript(
     event: 'completed',
     msg: 'video_processing_completed',
     provider,
-    outputSummary: { tokensUsed, insightsStatus, transcriptLength: transcription.length },
+    outputSummary: {
+      tokensUsed,
+      insightsStatus,
+      transcriptLength: video.transcription.length,
+    },
   });
 
   await triggerReferralRewardIfEligible(ctx.userId);
-
-  return { status: 'completed', dashboard: completeDashboard };
-}
-
-export async function processVideo(videoId: number): Promise<void> {
-  const video = await getVideoById(videoId);
-  if (!video) throw new Error('Video not found');
-
-  const ctx = buildPipelineContext(video);
-
-  try {
-    if (video.status === 'pending') {
-      await startVideoDownload(videoId);
-    }
-    const updated = await getVideoById(videoId);
-    if (!updated || updated.status === 'failed') {
-      throw new Error('Processing failed');
-    }
-    if (updated.status === 'downloaded') {
-      await startTranscription(videoId);
-    }
-    const maxAttempts = parseInt(process.env.MAX_TRANSCRIPTION_POLLS || '120', 10);
-    let attempts = 0;
-    while (attempts < maxAttempts) {
-      const result = await checkTranscriptionStatus(videoId);
-      if (result.status === 'completed' || result.status === 'failed') {
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 5000));
-      attempts++;
-    }
-    await failVideo(ctx, {
-      stage: 'poll',
-      code: 'PROCESSING_TIMEOUT',
-      message: 'Processing timed out',
-    });
-    throw new Error('Processing timed out');
-  } catch (error) {
-    const current = await getVideoById(videoId);
-    if (current?.status !== 'failed') {
-      await failVideo(ctx, {
-        stage: 'unknown',
-        code: 'UNKNOWN',
-        message: error instanceof Error ? error.message : 'Unknown error',
-      });
-    }
-    throw error;
-  }
 }
 
 async function triggerReferralRewardIfEligible(userId: number): Promise<void> {

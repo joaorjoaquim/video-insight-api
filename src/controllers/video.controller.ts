@@ -5,16 +5,18 @@ import {
   getVideoById,
   getVideosByUserId,
   getVideosCountByUserId,
-  processVideo,
   startVideoDownload,
-  startTranscription,
-  checkTranscriptionStatus,
+  startAnalysis,
+  reapVideo,
+  pollJob,
   getFailedVideos,
   getVideoTrace,
 } from '../services/video.service';
 import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
 import { buildPipelineContext } from '../lib/fail-video';
+import { vdcEnabled } from '../services/transcript-providers';
+import type { VideoEntity } from '../entities/Video';
 
 interface CreateVideoRequest {
   Body: {
@@ -59,18 +61,39 @@ function isVercel(): boolean {
   return process.env.VERCEL === '1' || !!process.env.VERCEL_ENV;
 }
 
-function scheduleBackgroundDownload(videoId: number): void {
-  const task = startVideoDownload(videoId).catch((error) => {
+function runInBackground(work: Promise<unknown>): void {
+  const task = work.catch((error) => {
     logVideoEvent({
-      stage: 'download',
+      stage: 'http',
       event: 'failed',
-      msg: 'background_download_error',
+      msg: 'background_step_error',
       errorMessage: error instanceof Error ? error.message : 'Unknown error',
     });
   });
 
   if (isVercel()) {
     waitUntil(task);
+  }
+}
+
+/** Gives the video the next push its state asks for. Every step claims the row, so extra polls do nothing. */
+async function advanceVideo(video: VideoEntity): Promise<void> {
+  if (video.status === 'completed' || video.status === 'failed') return;
+
+  if (video.status === 'pending') {
+    runInBackground(startVideoDownload(video.id));
+    return;
+  }
+  if (video.status === 'transcribing' && video.lastStage === 'transcribed') {
+    runInBackground(startAnalysis(video.id));
+    return;
+  }
+  if (await reapVideo(video.id)) return;
+
+  const hasJob =
+    !!video.supadataJobId || (!!video.transcriptionId && vdcEnabled());
+  if (hasJob && video.lastStage !== 'ai' && video.lastStage !== 'reaped') {
+    await pollJob(video.id);
   }
 }
 
@@ -107,7 +130,7 @@ export async function createVideoHandler(
       outputSummary: { videoId: video.id },
     });
 
-    scheduleBackgroundDownload(video.id);
+    runInBackground(startVideoDownload(video.id));
 
     return reply.status(201).send({
       ...video,
@@ -243,38 +266,10 @@ export async function checkVideoStatusHandler(
       });
     }
 
-    let statusResult: {
-      status:
-        | 'pending'
-        | 'downloaded'
-        | 'transcribing'
-        | 'completed'
-        | 'failed';
-    } = { status: video.status };
-
-    if (video.status === 'pending') {
-      try {
-        await startVideoDownload(video.id);
-        statusResult = { status: 'downloaded' };
-      } catch {
-        statusResult = { status: 'failed' };
-      }
-    } else if (video.status === 'downloaded') {
-      try {
-        await startTranscription(video.id);
-        statusResult = { status: 'transcribing' };
-      } catch {
-        statusResult = { status: 'failed' };
-      }
-    } else if (video.status === 'transcribing') {
-      try {
-        const result = await checkTranscriptionStatus(video.id);
-        statusResult = {
-          status: result.status as typeof statusResult.status,
-        };
-      } catch {
-        statusResult = { status: 'failed' };
-      }
+    try {
+      await advanceVideo(video);
+    } catch (error) {
+      request.log.error({ err: error, videoId: video.id }, 'video_advance_failed');
     }
 
     const updatedVideo = await getVideoById(parseInt(id));
@@ -287,8 +282,7 @@ export async function checkVideoStatusHandler(
       failureCode: updatedVideo?.failureCode,
       processingProvider: updatedVideo?.processingProvider,
       attemptCount: updatedVideo?.attemptCount,
-      status: statusResult.status,
-      message: `Video status: ${statusResult.status}`,
+      message: `Video status: ${updatedVideo?.status}`,
     });
   } catch (error) {
     request.log.error({ err: error }, 'video_status_failed');
@@ -318,13 +312,7 @@ export async function processVideoHandler(
       return reply.status(403).send({ message: 'Access denied' });
     }
 
-    const task = processVideo(parseInt(id)).catch((error) => {
-      request.log.error({ err: error, videoId: id }, 'Video processing error');
-    });
-
-    if (isVercel()) {
-      waitUntil(task);
-    }
+    runInBackground(startVideoDownload(video.id));
 
     return reply.status(202).send({
       message: 'Video processing started',

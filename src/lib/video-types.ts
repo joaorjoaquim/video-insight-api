@@ -36,9 +36,14 @@ export type FailureCode =
   | 'INSUFFICIENT_CREDITS'
   | 'VIDEO_INACCESSIBLE'
   | 'PROCESSING_TIMEOUT'
+  | 'GEMINI_FAILED'
+  | 'VIDEO_TOO_LONG'
+  | 'DAILY_CAP_REACHED'
+  | 'PROVIDER_RATE_LIMITED'
   | 'UNKNOWN';
 
 export type ProcessingProvider =
+  | 'gemini'
   | 'videodowncut'
   | 'supadata'
   | 'youtube_native'
@@ -57,4 +62,6 @@ export interface FailVideoOptions {
   code: FailureCode;
   message: string;
   refund?: boolean;
+  /** Leaves the video alone when its transcript is already saved or someone else is finishing it. */
+  onlyIfWaiting?: boolean;
 }
