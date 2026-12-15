@@ -7,10 +7,15 @@ import {
   createOrUpdateOAuthUser,
   findUserByReferralCode,
 } from '../services/user.service';
-import { OAuthService, OAuthProvider } from '../services/oauth.service';
+import {
+  getOAuthUrl,
+  readOAuthProfile,
+  type OAuthProvider,
+} from '../services/oauth.service';
+import { beginOAuth, endOAuth } from '../lib/oauth-transaction';
+import { UserRepository } from '../repositories/user.repository';
 import { grantCreditsInternal } from '../services/credit.service';
 import { TransactionType } from '../entities/CreditTransaction';
-import { UserRepository } from '../repositories/user.repository';
 import {
   issueRefreshToken,
   setRefreshCookie,
@@ -111,109 +116,58 @@ export async function loginController(
   }
 }
 
+const CALLBACK_PAGE = () =>
+  `${process.env.FRONTEND_URL || 'http://localhost:3000'}/auth/callback`;
+
+/** Every way a provider's sign-in can fail ends on a page of ours, never on an answer made for programs. */
+export const oauthFailed = (
+  reply: FastifyReply,
+  error: 'oauth_failed' | 'email_unverified' = 'oauth_failed'
+) => reply.redirect(`${CALLBACK_PAGE()}?error=${error}`);
+
 export async function oauthRedirectController(
   request: FastifyRequest,
   reply: FastifyReply
 ) {
-  const { provider } = request.params as { provider: string };
-
-  try {
-    if (!['google', 'discord', 'github'].includes(provider)) {
-      return reply.status(400).send({ message: 'Unsupported provider' });
-    }
-
-    const oauthUrl = OAuthService.getOAuthUrl(provider as OAuthProvider);
-    return reply.redirect(oauthUrl);
-  } catch (error) {
-    request.log.error(error);
-    return reply.status(500).send({ message: 'OAuth configuration error' });
-  }
+  const { provider } = request.params as { provider: OAuthProvider };
+  return reply.redirect(getOAuthUrl(provider, beginOAuth(reply, provider)));
 }
 
 export async function oauthCallbackController(
   request: FastifyRequest,
   reply: FastifyReply
 ) {
-  const { provider } = request.params as { provider: string };
-  const { code, state } = request.query as { code: string; state?: string };
-  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+  const { provider } = request.params as { provider: OAuthProvider };
+  const { code, state, error } = request.query as Record<
+    'code' | 'state' | 'error',
+    string | undefined
+  >;
 
-  try {
-    if (!['google', 'discord', 'github'].includes(provider)) {
-      request.log.warn({ provider }, 'oauth_callback_unsupported_provider');
-      return reply.status(400).send({ message: 'Unsupported provider' });
-    }
-
-    if (!code) {
-      return reply.status(400).send({ message: 'Authorization code required' });
-    }
-
-    const userProfile = await OAuthService.handleOAuthCallback(provider as OAuthProvider, code);
-
-    const linkState = state ? OAuthService.decodeLinkState(state) : null;
-    if (linkState && provider === 'github') {
-      try {
-        const existingUser = await UserRepository.findOne({ where: { id: linkState.userId } });
-        if (!existingUser) {
-          return reply.redirect(`${frontendUrl}/auth/callback?error=link_user_not_found`);
-        }
-        if (existingUser.githubId && userProfile.githubId && existingUser.githubId !== userProfile.githubId) {
-          return reply.redirect(`${frontendUrl}/wallet?error=github_already_linked`);
-        }
-        if (userProfile.githubId) {
-          const alreadyOwned = await UserRepository.findOne({ where: { githubId: userProfile.githubId } });
-          if (alreadyOwned && alreadyOwned.id !== existingUser.id) {
-            return reply.redirect(`${frontendUrl}/wallet?error=github_already_owned`);
-          }
-        }
-        await UserRepository.update(existingUser.id, {
-          githubUsername: userProfile.githubUsername || existingUser.githubUsername,
-          githubId: userProfile.githubId || existingUser.githubId,
-        });
-        request.log.info({ userId: existingUser.id }, 'github_account_linked');
-        return reply.redirect(`${frontendUrl}/wallet?github_linked=1`);
-      } catch (linkErr) {
-        request.log.error({ error: linkErr, userId: linkState.userId }, 'github_link_failed');
-        return reply.redirect(`${frontendUrl}/wallet?error=link_failed`);
-      }
-    }
-
-    const user = await createOrUpdateOAuthUser(
-      provider,
-      userProfile.providerId,
-      userProfile.email,
-      userProfile.name,
-      userProfile.avatarUrl,
-      userProfile.githubUsername,
-      userProfile.githubId
-    );
-
-    request.log.info({ userId: user.id, provider }, 'oauth_callback_success');
-
-    const accessToken = await reply.jwtSign(
-      { userId: user.id, email: user.email },
-      { expiresIn: '15m' }
-    );
-
-    const refreshToken = await issueRefreshToken(user.id);
-    setRefreshCookie(reply, refreshToken);
-
-    return reply.redirect(
-      `${frontendUrl}/auth/callback?access_token=${accessToken}&provider=${provider}`
-    );
-  } catch (error) {
-    request.log.error({ error, provider }, 'oauth_callback_error');
-    return reply.redirect(`${frontendUrl}/auth/callback?error=oauth_failed`);
+  const codeVerifier = endOAuth(request, reply, provider, state);
+  if (!codeVerifier) {
+    request.log.warn({ provider }, 'oauth_state_rejected');
+    return oauthFailed(reply);
   }
-}
+  if (error || !code) {
+    request.log.info({ provider }, 'oauth_cancelled');
+    return oauthFailed(reply);
+  }
 
-export async function linkGithubController(
-  request: FastifyRequest,
-  reply: FastifyReply
-) {
-  const userId = (request.user as any)?.userId as number;
-  if (!userId) return reply.status(401).send({ message: 'Unauthorized' });
+  const profile = await readOAuthProfile(provider, code, codeVerifier);
+  const user = await createOrUpdateOAuthUser(provider, profile);
+  if (!user) {
+    request.log.warn({ provider }, 'oauth_email_unverified');
+    return oauthFailed(reply, 'email_unverified');
+  }
 
-  const linkUrl = OAuthService.getLinkUrl('github', userId);
-  return reply.send({ url: linkUrl });
+  const accessToken = await reply.jwtSign(
+    { userId: user.id, email: user.email },
+    { expiresIn: '15m' }
+  );
+  setRefreshCookie(reply, await issueRefreshToken(user.id));
+  request.log.info({ userId: user.id, provider }, 'oauth_callback_success');
+
+  return reply.redirect(
+    `${CALLBACK_PAGE()}?access_token=${accessToken}&provider=${provider}`
+  );
 }

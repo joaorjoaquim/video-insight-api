@@ -3,6 +3,7 @@ import { UserRepository } from '../repositories/user.repository';
 import { UserEntity } from '../entities/User';
 import bcrypt from 'bcrypt';
 import logger from '../config/logger';
+import type { OAuthProfile, OAuthProvider } from './oauth.service';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -40,49 +41,32 @@ export async function createUser(
   return userWithoutPassword;
 }
 
+/**
+ * The account of somebody coming from a provider: the one that provider already opens, or the one with the same e-mail,
+ * or a new one. Null when it would take the e-mail and the provider does not say it was confirmed: anybody can type
+ * somebody else's address there.
+ */
 export async function createOrUpdateOAuthUser(
-  provider: string,
-  providerId: string,
-  email: string,
-  name: string,
-  avatarUrl?: string,
-  githubUsername?: string,
-  githubId?: string
-): Promise<Partial<UserEntity>> {
+  provider: OAuthProvider,
+  profile: OAuthProfile
+): Promise<Partial<UserEntity> | null> {
+  const { providerId, email, emailVerified, name, avatarUrl } = profile;
   let user = await UserRepository.findOne({ where: { providerId, provider } });
 
   if (!user) {
-    user = await UserRepository.findOne({ where: { email } });
-
-    if (user) {
-      user.provider = provider;
-      user.providerId = providerId;
-      user.avatarUrl = avatarUrl;
-      user.name = name;
-      if (githubUsername) user.githubUsername = githubUsername;
-      if (githubId) user.githubId = githubId;
-      if (!user.referralCode) user.referralCode = generateReferralCode();
-    } else {
-      user = UserRepository.create({
-        email,
-        name,
-        avatarUrl,
-        provider,
-        providerId,
-        password: null,
-        credits: 100,
-        referralCode: generateReferralCode(),
-        githubUsername: githubUsername || null,
-        githubId: githubId || null,
-      });
-    }
-  } else {
-    user.name = name;
-    user.avatarUrl = avatarUrl;
-    if (githubUsername) user.githubUsername = githubUsername;
-    if (githubId) user.githubId = githubId;
-    if (!user.referralCode) user.referralCode = generateReferralCode();
+    if (!email || !emailVerified) return null;
+    user =
+      (await UserRepository.findOne({ where: { email } })) ??
+      UserRepository.create({ email, password: null, credits: 100 });
+    user.provider = provider;
+    user.providerId = providerId;
   }
+
+  user.name = name;
+  user.avatarUrl = avatarUrl;
+  if (profile.githubUsername) user.githubUsername = profile.githubUsername;
+  if (profile.githubId) user.githubId = profile.githubId;
+  if (!user.referralCode) user.referralCode = generateReferralCode();
 
   const savedUser = await UserRepository.save(user);
   logger.info({ userId: savedUser.id, provider }, 'oauth_user_upserted');

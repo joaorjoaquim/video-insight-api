@@ -1,342 +1,178 @@
-import { createHmac } from 'crypto';
-import { UserEntity } from '../entities/User';
-import { UserRepository } from '../repositories/user.repository';
-
 export type OAuthProvider = 'google' | 'discord' | 'github';
 
-interface OAuthUserProfile {
-  email: string;
+export interface OAuthProfile {
+  providerId: string;
   name: string;
   avatarUrl?: string;
-  providerId: string;
+  email: string | null;
+  /** Whether the provider says it has confirmed that the e-mail is theirs. */
+  emailVerified: boolean;
   githubUsername?: string;
   githubId?: string;
 }
 
-interface GoogleUserInfo {
-  id: string;
-  email: string;
-  name: string;
-  picture?: string;
+interface ProviderConfig {
+  authorizeUrl: string;
+  tokenUrl: string;
+  scope: string;
+  readProfile: (accessToken: string) => Promise<OAuthProfile>;
 }
 
-interface DiscordUserInfo {
-  id: string;
-  email: string;
-  username: string;
-  avatar?: string;
+async function getJson<T>(
+  url: string,
+  accessToken: string,
+  headers: Record<string, string> = {}
+): Promise<T> {
+  const response = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}`, ...headers },
+  });
+  if (!response.ok) {
+    throw new Error(`Profile request answered ${response.status}`);
+  }
+  return response.json() as Promise<T>;
 }
 
-interface GitHubUserInfo {
-  id: number;
-  login: string;
-  name: string | null;
-  email: string | null;
-  avatar_url?: string;
+const GITHUB_HEADERS = {
+  Accept: 'application/vnd.github+json',
+  'X-GitHub-Api-Version': '2022-11-28',
+};
+
+const PROVIDERS: Record<OAuthProvider, ProviderConfig> = {
+  google: {
+    authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+    tokenUrl: 'https://oauth2.googleapis.com/token',
+    scope: 'openid email profile',
+    async readProfile(accessToken) {
+      const user = await getJson<{
+        id: string;
+        email?: string;
+        verified_email?: boolean;
+        name: string;
+        picture?: string;
+      }>('https://www.googleapis.com/oauth2/v2/userinfo', accessToken);
+      return {
+        providerId: user.id,
+        name: user.name,
+        avatarUrl: user.picture,
+        email: user.email ?? null,
+        emailVerified: user.verified_email === true,
+      };
+    },
+  },
+  discord: {
+    authorizeUrl: 'https://discord.com/api/oauth2/authorize',
+    tokenUrl: 'https://discord.com/api/oauth2/token',
+    scope: 'identify email',
+    async readProfile(accessToken) {
+      const user = await getJson<{
+        id: string;
+        username: string;
+        avatar?: string | null;
+        email?: string | null;
+        verified?: boolean;
+      }>('https://discord.com/api/users/@me', accessToken);
+      return {
+        providerId: user.id,
+        name: user.username,
+        avatarUrl: user.avatar
+          ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png`
+          : undefined,
+        email: user.email ?? null,
+        emailVerified: user.verified === true,
+      };
+    },
+  },
+  github: {
+    authorizeUrl: 'https://github.com/login/oauth/authorize',
+    tokenUrl: 'https://github.com/login/oauth/access_token',
+    scope: 'read:user user:email',
+    async readProfile(accessToken) {
+      const [user, emails] = await Promise.all([
+        getJson<{
+          id: number;
+          login: string;
+          name: string | null;
+          avatar_url?: string;
+        }>('https://api.github.com/user', accessToken, GITHUB_HEADERS),
+        // The e-mail in the profile is whatever the person typed there; only this list says what was confirmed.
+        getJson<Array<{ email: string; primary: boolean; verified: boolean }>>(
+          'https://api.github.com/user/emails',
+          accessToken,
+          GITHUB_HEADERS
+        ),
+      ]);
+      const confirmed = emails.find((entry) => entry.primary && entry.verified);
+      return {
+        providerId: String(user.id),
+        name: user.name || user.login,
+        avatarUrl: user.avatar_url,
+        email: confirmed?.email ?? null,
+        emailVerified: !!confirmed,
+        githubUsername: user.login,
+        githubId: String(user.id),
+      };
+    },
+  },
+};
+
+function credentials(provider: OAuthProvider) {
+  const prefix = provider.toUpperCase();
+  const clientId = process.env[`${prefix}_CLIENT_ID`];
+  const clientSecret = process.env[`${prefix}_CLIENT_SECRET`];
+  if (!clientId || !clientSecret) {
+    throw new Error(`${prefix}_CLIENT_ID and _SECRET are not configured`);
+  }
+  return { clientId, clientSecret };
 }
 
-export class OAuthService {
-  private static readonly GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
-  private static readonly GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
-  private static readonly DISCORD_CLIENT_ID = process.env.DISCORD_CLIENT_ID;
-  private static readonly DISCORD_CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET;
-  private static readonly GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID;
-  private static readonly GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET;
-  private static readonly REDIRECT_BASE_URL =
-    process.env.OAUTH_REDIRECT_BASE_URL || 'https://api.summaryvideos.com/auth/callback';
+const redirectUri = (provider: OAuthProvider) =>
+  `${process.env.OAUTH_REDIRECT_BASE_URL || 'https://api.summaryvideos.com/auth/callback'}/${provider}`;
 
-  static getOAuthUrl(provider: OAuthProvider): string {
-    const baseUrl = this.getProviderBaseUrl(provider);
-    const clientId = this.getClientId(provider);
-    const scope = this.getScope(provider);
-    const redirectUri = `${this.REDIRECT_BASE_URL}/${provider}`;
+export function getOAuthUrl(
+  provider: OAuthProvider,
+  { state, codeChallenge }: { state: string; codeChallenge: string }
+): string {
+  const { authorizeUrl, scope } = PROVIDERS[provider];
+  const params = new URLSearchParams({
+    client_id: credentials(provider).clientId,
+    redirect_uri: redirectUri(provider),
+    response_type: 'code',
+    scope,
+    state,
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+  });
+  return `${authorizeUrl}?${params}`;
+}
 
-    const params = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      response_type: 'code',
-      scope: scope,
-    });
+export async function readOAuthProfile(
+  provider: OAuthProvider,
+  code: string,
+  codeVerifier: string
+): Promise<OAuthProfile> {
+  const { tokenUrl, readProfile } = PROVIDERS[provider];
+  const { clientId, clientSecret } = credentials(provider);
 
-    return `${baseUrl}?${params.toString()}`;
-  }
-
-  static getLinkUrl(provider: OAuthProvider, userId: number): string {
-    const baseUrl = this.getProviderBaseUrl(provider);
-    const clientId = this.getClientId(provider);
-    const scope = this.getScope(provider);
-    const redirectUri = `${this.REDIRECT_BASE_URL}/${provider}`;
-
-    const secret = process.env.JWT_SECRET;
-    if (!secret) throw new Error('JWT_SECRET env var is required');
-    const iat = Math.floor(Date.now() / 1000);
-    const sigPayload = `${userId}:link:${iat}`;
-    const sig = createHmac('sha256', secret).update(sigPayload).digest('hex');
-
-    const statePayload = Buffer.from(
-      JSON.stringify({ userId, mode: 'link', iat, sig })
-    ).toString('base64url');
-
-    const params = new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      response_type: 'code',
-      scope: scope,
-      state: statePayload,
-    });
-
-    return `${baseUrl}?${params.toString()}`;
-  }
-
-  static decodeLinkState(state: string): { userId: number; mode: string } | null {
-    try {
-      const decoded = JSON.parse(Buffer.from(state, 'base64url').toString('utf-8'));
-      if (!decoded.userId || decoded.mode !== 'link') return null;
-      if (typeof decoded.userId !== 'number' || typeof decoded.iat !== 'number') return null;
-      if (Math.floor(Date.now() / 1000) - decoded.iat > 600) return null;
-
-      const secret = process.env.JWT_SECRET;
-      if (!secret) throw new Error('JWT_SECRET env var is required');
-      const sigPayload = `${decoded.userId}:link:${decoded.iat}`;
-      const expectedSig = createHmac('sha256', secret).update(sigPayload).digest('hex');
-      if (decoded.sig !== expectedSig) return null;
-
-      return decoded;
-    } catch {
-      return null;
-    }
-  }
-
-  static async handleOAuthCallback(
-    provider: OAuthProvider,
-    code: string
-  ): Promise<OAuthUserProfile> {
-    try {
-      const accessToken = await this.exchangeCodeForToken(provider, code);
-      return this.fetchUserProfile(provider, accessToken);
-    } catch (error) {
-      throw new Error(`OAuth callback failed for ${provider}: ${error.message}`);
-    }
-  }
-
-  private static getProviderBaseUrl(provider: OAuthProvider): string {
-    switch (provider) {
-      case 'google':
-        return 'https://accounts.google.com/o/oauth2/v2/auth';
-      case 'discord':
-        return 'https://discord.com/api/oauth2/authorize';
-      case 'github':
-        return 'https://github.com/login/oauth/authorize';
-      default:
-        throw new Error(`Unsupported provider: ${provider}`);
-    }
-  }
-
-  private static getClientId(provider: OAuthProvider): string {
-    switch (provider) {
-      case 'google':
-        if (!this.GOOGLE_CLIENT_ID) throw new Error('GOOGLE_CLIENT_ID not configured');
-        return this.GOOGLE_CLIENT_ID;
-      case 'discord':
-        if (!this.DISCORD_CLIENT_ID) throw new Error('DISCORD_CLIENT_ID not configured');
-        return this.DISCORD_CLIENT_ID;
-      case 'github':
-        if (!this.GITHUB_CLIENT_ID) throw new Error('GITHUB_CLIENT_ID not configured');
-        return this.GITHUB_CLIENT_ID;
-      default:
-        throw new Error(`Unsupported provider: ${provider}`);
-    }
-  }
-
-  private static getScope(provider: OAuthProvider): string {
-    switch (provider) {
-      case 'google':
-        return 'openid email profile';
-      case 'discord':
-        return 'identify email';
-      case 'github':
-        return 'read:user user:email';
-      default:
-        throw new Error(`Unsupported provider: ${provider}`);
-    }
-  }
-
-  private static async exchangeCodeForToken(
-    provider: OAuthProvider,
-    code: string
-  ): Promise<string> {
-    const tokenUrl = this.getTokenUrl(provider);
-    const clientSecret = this.getClientSecret(provider);
-
-    const headers: Record<string, string> = {
+  const response = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-    };
-
-    // GitHub requires Accept: application/json to get JSON response
-    if (provider === 'github') {
-      headers['Accept'] = 'application/json';
-    }
-
-    const response = await fetch(tokenUrl, {
-      method: 'POST',
-      headers,
-      body: new URLSearchParams({
-        client_id: this.getClientId(provider),
-        client_secret: clientSecret,
-        code,
-        grant_type: 'authorization_code',
-        redirect_uri: `${this.REDIRECT_BASE_URL}/${provider}`,
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Token exchange failed: ${error}`);
-    }
-
-    const data = await response.json();
-
-    if (data.error) {
-      throw new Error(`Token exchange error: ${data.error_description || data.error}`);
-    }
-
-    return data.access_token;
+      Accept: 'application/json',
+    },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      code_verifier: codeVerifier,
+      grant_type: 'authorization_code',
+      redirect_uri: redirectUri(provider),
+    }),
+  });
+  const answer = await response.json().catch(() => ({}));
+  if (!response.ok || !answer.access_token) {
+    throw new Error(
+      `Token exchange answered ${response.status} ${answer.error ?? ''}`.trim()
+    );
   }
-
-  private static getTokenUrl(provider: OAuthProvider): string {
-    switch (provider) {
-      case 'google':
-        return 'https://oauth2.googleapis.com/token';
-      case 'discord':
-        return 'https://discord.com/api/oauth2/token';
-      case 'github':
-        return 'https://github.com/login/oauth/access_token';
-      default:
-        throw new Error(`Unsupported provider: ${provider}`);
-    }
-  }
-
-  private static getClientSecret(provider: OAuthProvider): string {
-    switch (provider) {
-      case 'google':
-        if (!this.GOOGLE_CLIENT_SECRET) throw new Error('GOOGLE_CLIENT_SECRET not configured');
-        return this.GOOGLE_CLIENT_SECRET;
-      case 'discord':
-        if (!this.DISCORD_CLIENT_SECRET) throw new Error('DISCORD_CLIENT_SECRET not configured');
-        return this.DISCORD_CLIENT_SECRET;
-      case 'github':
-        if (!this.GITHUB_CLIENT_SECRET) throw new Error('GITHUB_CLIENT_SECRET not configured');
-        return this.GITHUB_CLIENT_SECRET;
-      default:
-        throw new Error(`Unsupported provider: ${provider}`);
-    }
-  }
-
-  private static async fetchUserProfile(
-    provider: OAuthProvider,
-    accessToken: string
-  ): Promise<OAuthUserProfile> {
-    const userInfoUrl = this.getUserInfoUrl(provider);
-
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${accessToken}`,
-    };
-
-    if (provider === 'github') {
-      headers['Accept'] = 'application/vnd.github+json';
-      headers['X-GitHub-Api-Version'] = '2022-11-28';
-    }
-
-    const response = await fetch(userInfoUrl, { headers });
-
-    if (!response.ok) {
-      throw new Error(`Failed to fetch user profile from ${provider}`);
-    }
-
-    const userInfo = await response.json();
-
-    switch (provider) {
-      case 'google':
-        return this.parseGoogleUserInfo(userInfo as GoogleUserInfo);
-      case 'discord':
-        return this.parseDiscordUserInfo(userInfo as DiscordUserInfo);
-      case 'github':
-        return this.parseGitHubUserInfo(userInfo as GitHubUserInfo, accessToken);
-      default:
-        throw new Error(`Unsupported provider: ${provider}`);
-    }
-  }
-
-  private static getUserInfoUrl(provider: OAuthProvider): string {
-    switch (provider) {
-      case 'google':
-        return 'https://www.googleapis.com/oauth2/v2/userinfo';
-      case 'discord':
-        return 'https://discord.com/api/users/@me';
-      case 'github':
-        return 'https://api.github.com/user';
-      default:
-        throw new Error(`Unsupported provider: ${provider}`);
-    }
-  }
-
-  private static parseGoogleUserInfo(userInfo: GoogleUserInfo): OAuthUserProfile {
-    return {
-      email: userInfo.email,
-      name: userInfo.name,
-      avatarUrl: userInfo.picture,
-      providerId: userInfo.id,
-    };
-  }
-
-  private static parseDiscordUserInfo(userInfo: DiscordUserInfo): OAuthUserProfile {
-    const avatarUrl = userInfo.avatar
-      ? `https://cdn.discordapp.com/avatars/${userInfo.id}/${userInfo.avatar}.png`
-      : undefined;
-
-    return {
-      email: userInfo.email,
-      name: userInfo.username,
-      avatarUrl,
-      providerId: userInfo.id,
-    };
-  }
-
-  private static async parseGitHubUserInfo(
-    userInfo: GitHubUserInfo,
-    accessToken: string
-  ): Promise<OAuthUserProfile> {
-    let email = userInfo.email;
-
-    // GitHub may not expose email publicly — fetch from emails endpoint
-    if (!email) {
-      const emailsRes = await fetch('https://api.github.com/user/emails', {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          Accept: 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-        },
-      });
-
-      if (emailsRes.ok) {
-        const emails: Array<{ email: string; primary: boolean; verified: boolean }> =
-          await emailsRes.json();
-        const primary = emails.find((e) => e.primary && e.verified);
-        email = primary?.email || emails[0]?.email || null;
-      }
-    }
-
-    if (!email) {
-      throw new Error('GitHub account has no accessible email address');
-    }
-
-    return {
-      email,
-      name: userInfo.name || userInfo.login,
-      avatarUrl: userInfo.avatar_url,
-      providerId: String(userInfo.id),
-      githubUsername: userInfo.login,
-      githubId: String(userInfo.id),
-    };
-  }
+  return readProfile(answer.access_token);
 }

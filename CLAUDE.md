@@ -91,8 +91,7 @@ src/
 | POST | `/auth/signup` | — | Register email/password → `{ user, token }`. Accepts optional `referralCode`. |
 | POST | `/auth/login` | — | Login → `{ user, token }` |
 | GET | `/auth/oauth/:provider` | — | Redirect to OAuth (`google` \| `discord` \| `github`) |
-| GET | `/auth/callback/:provider` | — | OAuth callback, redirects with token |
-| GET | `/auth/link/github` | JWT | Returns `{ url }` — frontend redirects to `url` to start GitHub OAuth link flow; on success callback redirects to /wallet?github_linked=1 |
+| GET | `/auth/callback/:provider` | — | OAuth callback, redirects to `/auth/callback` on the web with the token or `?error=oauth_failed` \| `email_unverified` |
 | GET | `/user/profile` | JWT | Current user data |
 | GET | `/user/:id` | — | Get user by ID |
 | GET | `/user/referral` | JWT | Referral code + URL + stats; auto-generates code if missing |
@@ -116,7 +115,7 @@ src/
 
 JWT expiry: 15 days. Token returned on signup/login/OAuth callback.
 
-OAuth providers: `google`, `discord`, `github`.
+OAuth providers: `google`, `discord`, `github`. A sign-in is tied to the browser that started it (`src/lib/oauth-transaction.ts`: signed 10-minute cookie, `state`, PKCE), and an e-mail the provider does not say it confirmed never opens or creates an account.
 
 Admin routes: `X-Admin-Hash` header, compared with `ADMIN_CREDIT_HASH` env var using timing-safe compare (`crypto.timingSafeEqual` + SHA-256). Rate-limited 10 req/15 min per IP.
 

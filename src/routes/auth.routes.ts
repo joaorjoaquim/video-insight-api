@@ -1,10 +1,15 @@
-import { FastifyInstance } from 'fastify';
+import type {
+  FastifyError,
+  FastifyInstance,
+  FastifyReply,
+  FastifyRequest,
+} from 'fastify';
 import {
   loginController,
   signupController,
   oauthRedirectController,
   oauthCallbackController,
-  linkGithubController,
+  oauthFailed,
 } from '../controllers/auth.controller';
 import { refreshController, logoutController } from '../controllers/refresh.controller';
 import {
@@ -16,6 +21,21 @@ import {
   OAuthProviderSchema,
 } from '../schemas/auth.schema';
 import { Type } from '@sinclair/typebox';
+
+// For the two routes a person opens in the browser: a refusal of the schema, the rate limit or the provider ends on our
+// page. The address is left out of the log, because it carries the provider's code.
+function failOnOurPage(
+  error: FastifyError,
+  request: FastifyRequest,
+  reply: FastifyReply
+) {
+  request.log.error({ reason: error.message }, 'oauth_error');
+  return oauthFailed(reply);
+}
+
+const noStore = async (_request: FastifyRequest, reply: FastifyReply) => {
+  reply.header('Cache-Control', 'no-store');
+};
 
 export async function authRoutes(fastify: FastifyInstance) {
   // Signup route
@@ -56,16 +76,9 @@ export async function authRoutes(fastify: FastifyInstance) {
   fastify.get(
     '/oauth/:provider',
     {
-      schema: {
-        params: Type.Object({
-          provider: OAuthProviderSchema,
-        }),
-        response: {
-          302: Type.Null(), // Redirect response
-          400: ErrorResponseSchema,
-          500: ErrorResponseSchema,
-        },
-      },
+      schema: { params: Type.Object({ provider: OAuthProviderSchema }) },
+      onRequest: noStore,
+      errorHandler: failOnOurPage,
     },
     oauthRedirectController
   );
@@ -75,32 +88,17 @@ export async function authRoutes(fastify: FastifyInstance) {
     '/callback/:provider',
     {
       schema: {
-        params: Type.Object({
-          provider: OAuthProviderSchema,
-        }),
+        params: Type.Object({ provider: OAuthProviderSchema }),
         querystring: Type.Object({
-          code: Type.String({
-            description: 'Authorization code from OAuth provider',
-          }),
+          code: Type.Optional(Type.String()),
           state: Type.Optional(Type.String()),
+          error: Type.Optional(Type.String()),
         }),
-        response: {
-          200: AuthResponseSchema,
-          400: ErrorResponseSchema,
-          500: ErrorResponseSchema,
-        },
       },
+      onRequest: noStore,
+      errorHandler: failOnOurPage,
     },
     oauthCallbackController
-  );
-
-  // GitHub account link route (JWT protected)
-  fastify.get(
-    '/link/github',
-    {
-      preHandler: [fastify.authenticate],
-    },
-    linkGithubController
   );
 
   // Refresh access token using HttpOnly refresh_token cookie
