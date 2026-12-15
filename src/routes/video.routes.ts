@@ -27,12 +27,15 @@ export async function videoRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/',
     {
+      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
       schema: {
         body: CreateVideoBodySchema,
         response: {
           201: VideoResponseSchema,
           400: ErrorResponseSchema,
           401: ErrorResponseSchema,
+          422: ErrorResponseSchema,
+          429: ErrorResponseSchema,
         },
       },
     },
@@ -85,7 +88,7 @@ export async function videoRoutes(fastify: FastifyInstance) {
         }),
         response: {
           200: Type.Object({
-            videos: Type.Array(VideoResponseSchema),
+            videos: VideoListResponseSchema,
             pagination: Type.Object({
               total: Type.Number(),
               limit: Type.Number(),

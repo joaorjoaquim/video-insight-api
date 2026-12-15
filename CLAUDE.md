@@ -53,7 +53,9 @@ src/
 │   ├── user.service.ts                   # User CRUD, OAuth user creation/update, referral code generation
 │   ├── credit.service.ts                 # grantCredits (admin), grantCreditsInternal, deduct, history
 │   ├── oauth.service.ts                  # Google + Discord + GitHub OAuth flows
-│   ├── video.service.ts                  # Video CRUD, status management
+│   ├── video.service.ts                  # Re-exports of the video modules for the controllers
+│   ├── submission.service.ts             # Charge + create a video in one transaction, limits per user
+│   ├── video-read.service.ts             # Light reads for the list and the status, progress of a video
 │   ├── video-pipeline.service.ts         # Step A (transcript), step B (analysis), job polling, reaper, referral trigger
 │   ├── transcript-providers/             # gemini, supadata, videodowncut (flag), daily cap, YouTube URL parsing
 │   ├── video-ai.service.ts               # OpenAI integration
@@ -96,10 +98,10 @@ src/
 | GET | `/user/profile` | JWT | Current user data |
 | GET | `/user/:id` | — | Get user by ID |
 | GET | `/user/referral` | JWT | Referral code + URL + stats; auto-generates code if missing |
-| POST | `/video` | JWT | Submit video URL for processing |
-| GET | `/video` | JWT | List user's videos |
+| POST | `/video` | JWT | Submit a YouTube URL. 422 `UNSUPPORTED_URL`, 429 `TOO_MANY_IN_PROGRESS`, 400 `INSUFFICIENT_CREDITS` |
+| GET | `/video` | JWT | List user's videos (card fields only, 100 at most) |
 | GET | `/video/:id` | JWT | Get video details |
-| GET | `/video/:id/status` | JWT | Poll processing status |
+| GET | `/video/:id/status` | JWT | Status, `step` and `progress` (under 1 kB) |
 | GET | `/credits` | JWT | Balance + transaction history (limit, offset) |
 | POST | `/credits/redeem` | JWT | Redeem a promo code once per user |
 | POST | `/credits/claim/github` | JWT | Claim credits for starring/forking a repo (once per action per repo) |
@@ -129,13 +131,18 @@ Cron routes: `Authorization: Bearer <CRON_SECRET>` header (Vercel injects automa
 `pending → transcribing → completed | failed`; `lastStage` tells where a `transcribing` video is: `transcribe`, `job` (queued at a provider), `transcribed`, `ai`, `reaped`.
 
 1. **Step A** (`startVideoDownload`, in background after `POST /video` or the first status poll): oEmbed title → free token count for the duration → limits → Gemini in parallel 5-min windows → Supadata captions → VideoDownCut only with `VDC_ENABLED=true`. Ends in `transcribed`, `job` or `failed`.
-2. **Step B** (`startAnalysis`, started by the next status poll): OpenAI analysis. If it fails or runs out of time the video completes with the transcript only (`meta.insightsStatus = 'degraded'`).
+2. **Step B** (`startAnalysis`, right after step A in the same function; the next status poll starts it if step A ran long): OpenAI analysis. If it fails or runs out of time the video completes with the transcript only (`meta.insightsStatus = 'degraded'`).
+
+A lecture that another video already finished (same YouTube id, transcribed by Gemini, complete analysis, no hole) is copied instead of processed (`reuseFinishedVideo`).
 
 Rules that keep it correct:
+- The list and the status never select `transcription` or `dashboard` (`video-read.service.ts`): they are most of a row's weight, and the status is polled.
+- A submission runs under an advisory lock per user: debit, video and ledger row commit together, the same link in progress is returned instead of charged again, and at most 3 videos run at a time.
+- The function runs in `gru1`, next to the database (`vercel.json`). `Server-Timing` on every answer is the time spent in the API.
 - Only `lib/claim-video.ts` and `lib/fail-video.ts` move a video between stages. Each is a conditional UPDATE; whoever gets `false` stops. Nothing else writes `status` or `lastStage`.
 - `failVideo` refunds inside the same transaction and ignores finished videos. Completion never debits and never changes the ledger amount: the 5 credits of the submission are the price.
 - A video untouched for 15 min (30 with a queued job) was abandoned by a killed function; the next poll settles it (`reapVideo`).
-- `GEMINI_DAILY_MINUTES_CAP` is reserved in `video_processing_logs` before any paid call. No stored reservation, no call.
+- `GEMINI_USER_DAILY_MINUTES` and `GEMINI_DAILY_MINUTES_CAP` are reserved in `video_processing_logs` before any paid call. No stored reservation, no call.
 - A Gemini window refused for overload (HTTP 5xx) is asked for up to 4 times; an answer that may have been billed is repeated at most once. `RECITATION` (the filter that blocks law read aloud) goes again as two halves.
 - Windows still missing are filled from the video's own captions (`assembleTranscript`). Without captions they show as `[trecho sem transcrição]`, up to 10% of the video; above that the captions alone are used, or the video fails with a refund.
 - Both steps must fit `maxDuration` (300 s, `vercel.json`).
@@ -228,7 +235,7 @@ CRON_SECRET=
 WEEKLY_CREDIT_FLOOR=100
 ```
 
-Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMINI_DAILY_MINUTES_CAP`, `VDC_ENABLED`, `SUPADATA_API_KEY`.
+Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMINI_USER_DAILY_MINUTES`, `GEMINI_DAILY_MINUTES_CAP`, `VDC_ENABLED`, `SUPADATA_API_KEY`.
 
 ---
 

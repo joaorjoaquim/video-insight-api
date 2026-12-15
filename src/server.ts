@@ -19,6 +19,8 @@ export function buildServer() {
   
   const app = Fastify({
     pluginTimeout: 60000,
+    // Vercel overwrites X-Forwarded-For, so request.ip is the caller and not one proxy shared by everybody.
+    trustProxy: !!isVercel,
     genReqId: (req) =>
       (req.headers['x-correlation-id'] as string) ||
       `req_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
@@ -58,6 +60,16 @@ export function buildServer() {
     timeWindow: '1 minute',
     redis: process.env.RATE_LIMIT_REDIS_URL ? undefined : cacheService,
     skipOnError: true,
+    errorResponseBuilder: (_request, context) =>
+      Object.assign(new Error(`Too many requests, retry in ${context.after}`), {
+        statusCode: context.statusCode,
+        code: 'RATE_LIMITED',
+      }),
+  });
+
+  app.addHook('onSend', (_request, reply, payload, done) => {
+    reply.header('Server-Timing', `app;dur=${reply.elapsedTime.toFixed(1)}`);
+    done(null, payload);
   });
 
   app.addHook('onSend', (_request, reply, payload, done) => {

@@ -24,5 +24,6 @@ export function errorHandler(
       statusCode >= 500
         ? 'An internal server error occurred'
         : error.message,
+    ...(error.code === 'RATE_LIMITED' && { code: error.code }),
   });
 }

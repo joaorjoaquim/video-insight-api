@@ -22,6 +22,7 @@ export async function authRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/signup',
     {
+      config: { rateLimit: { max: 10, timeWindow: '1 hour' } },
       schema: {
         body: SignupBodySchema,
         response: {
@@ -38,6 +39,7 @@ export async function authRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/login',
     {
+      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
       schema: {
         body: LoginBodySchema,
         response: {

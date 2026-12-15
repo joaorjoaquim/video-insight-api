@@ -17,7 +17,7 @@ const MIN_USEFUL_TIME_MS = 15_000;
 const MAX_SILENT_GAP_SECONDS = 120;
 const MAX_MISSING_RATIO = 0.1;
 const MIN_SEGMENTS = 3;
-const HOLE_TEXT = '[trecho sem transcrição]';
+export const HOLE_TEXT = '[trecho sem transcrição]';
 
 const PROMPT =
   'Transcribe the speech of this video in the language the speaker uses. Never translate: if the speaker talks in Portuguese, write Portuguese. Start a new line at every sentence and begin each line with the time it starts in the video as [mm:ss] (minutes may exceed 59, e.g. [75:10]). Output only the transcript.';

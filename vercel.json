@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "regions": ["gru1"],
   "builds": [
     {
       "src": "src/api/index.ts",

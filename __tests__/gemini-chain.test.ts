@@ -436,10 +436,10 @@ describe('estimateDuration', () => {
 });
 
 describe('reserveDailyMinutes', () => {
-  function database(used: number) {
+  function database(used: number, mine = 0) {
     const manager = {
       query: jest.fn(async (sql: string) =>
-        sql.includes('SUM') ? [{ used }] : []
+        sql.includes('SUM') ? [{ used, mine }] : []
       ),
       insert: jest.fn(),
     };
@@ -452,7 +452,7 @@ describe('reserveDailyMinutes', () => {
   it('locks, then stores the seconds while they fit', async () => {
     process.env.GEMINI_DAILY_MINUTES_CAP = '10';
     const manager = database(300);
-    expect(await reserveDailyMinutes(ctx, 300)).toBe(true);
+    expect(await reserveDailyMinutes(ctx, 300)).toBe('ok');
     expect(manager.query.mock.calls[0][0]).toContain('pg_advisory_xact_lock');
     expect(manager.insert).toHaveBeenCalledTimes(1);
   });
@@ -460,11 +460,20 @@ describe('reserveDailyMinutes', () => {
   it('refuses what does not fit, and everything when the cap is 0', async () => {
     process.env.GEMINI_DAILY_MINUTES_CAP = '10';
     const manager = database(301);
-    expect(await reserveDailyMinutes(ctx, 300)).toBe(false);
+    expect(await reserveDailyMinutes(ctx, 300)).toBe('global');
     process.env.GEMINI_DAILY_MINUTES_CAP = '0';
     database(0);
-    expect(await reserveDailyMinutes(ctx, 1)).toBe(false);
+    expect(await reserveDailyMinutes(ctx, 1)).toBe('global');
     expect(manager.insert).not.toHaveBeenCalled();
+  });
+
+  it("answers with the user's own limit first", async () => {
+    process.env.GEMINI_DAILY_MINUTES_CAP = '10';
+    process.env.GEMINI_USER_DAILY_MINUTES = '5';
+    const manager = database(600, 1);
+    expect(await reserveDailyMinutes(ctx, 300)).toBe('user');
+    expect(manager.insert).not.toHaveBeenCalled();
+    delete process.env.GEMINI_USER_DAILY_MINUTES;
   });
 });
 

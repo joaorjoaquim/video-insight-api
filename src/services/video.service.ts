@@ -2,8 +2,6 @@
  * Public API for video processing — re-exports pipeline + AI modules.
  */
 export {
-  createVideo,
-  createVideoWithCredits,
   getVideoById,
   getVideosByUserId,
   getVideosCountByUserId,
@@ -19,5 +17,8 @@ export {
   formatRawTranscription,
   generateAIInsights,
 } from './video-ai.service';
+
+export { createVideoWithCredits } from './submission.service';
+export { getProgress, getVideoState } from './video-read.service';
 
 export { getVideoTrace } from '../lib/log-video-event';

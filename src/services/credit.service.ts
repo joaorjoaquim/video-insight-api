@@ -31,16 +31,6 @@ export interface TransactionWithVideoInfo {
   } | null;
 }
 
-export interface CreditSpendRequest {
-  userId: number;
-  amount: number;
-  description: string;
-  referenceId?: string;
-  referenceType?: string;
-  tokensUsed?: number;
-  videoId?: number; // Add videoId to the request
-}
-
 export interface CreditRefundRequest {
   userId: number;
   amount: number;
@@ -161,48 +151,6 @@ export async function getUserTransactionHistory(
     transactions: enhancedTransactions,
     nextCursor,
   };
-}
-
-export async function spendCredits(
-  request: CreditSpendRequest
-): Promise<boolean> {
-  const {
-    userId,
-    amount,
-    description,
-    referenceId,
-    referenceType,
-    tokensUsed,
-    videoId,
-  } = request;
-
-  // Check if user has enough credits
-  const user = await UserRepository.findOne({ where: { id: userId } });
-  if (!user || user.credits < amount) {
-    return false;
-  }
-
-  // Create transaction record with video relation
-  const transaction = CreditTransactionRepository.create({
-    userId,
-    amount: -amount, // Negative for spending
-    type: TransactionType.SPEND,
-    status: TransactionStatus.COMPLETED,
-    description,
-    referenceId,
-    referenceType,
-    tokensUsed,
-    videoId, // Add videoId to the transaction
-  });
-
-  await CreditTransactionRepository.save(transaction);
-
-  // Update user credits
-  await UserRepository.update(userId, {
-    credits: user.credits - amount,
-  });
-
-  return true;
 }
 
 export async function refundCredits(

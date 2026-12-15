@@ -11,7 +11,11 @@ jest.mock('../src/lib/log-video-event', () => ({
   getVideoTrace: jest.fn(),
 }));
 jest.mock('../src/config/db.config', () => ({
-  connectionSource: { transaction: jest.fn(), getRepository: jest.fn() },
+  connectionSource: {
+    transaction: jest.fn(),
+    getRepository: jest.fn(),
+    query: jest.fn(async () => [{ covered: 0, seconds: 0 }]),
+  },
 }));
 jest.mock('../src/repositories/video.repository', () => ({
   VideoRepository: {
@@ -19,6 +23,7 @@ jest.mock('../src/repositories/video.repository', () => ({
     update: jest.fn(),
     increment: jest.fn(),
     count: jest.fn(),
+    createQueryBuilder: jest.fn(),
   },
 }));
 jest.mock('../src/repositories/user.repository', () => ({
@@ -28,7 +33,6 @@ jest.mock('../src/repositories/credit-transaction.repository', () => ({
   CreditTransactionRepository: { findOne: jest.fn(), update: jest.fn() },
 }));
 jest.mock('../src/services/credit.service', () => ({
-  spendCredits: jest.fn(),
   grantCreditsInternal: jest.fn(),
 }));
 jest.mock('../src/lib/claim-video', () => ({
@@ -58,7 +62,6 @@ jest.mock('../src/services/transcript-providers', () => ({
 import { connectionSource } from '../src/config/db.config';
 import { VideoRepository } from '../src/repositories/video.repository';
 import { CreditTransactionRepository } from '../src/repositories/credit-transaction.repository';
-import { spendCredits } from '../src/services/credit.service';
 import { logVideoEvent } from '../src/lib/log-video-event';
 import { failVideo } from '../src/lib/fail-video';
 import * as claims from '../src/lib/claim-video';
@@ -125,6 +128,18 @@ function ledger(affected: number, { refundFails = false } = {}) {
 const failureCode = (state: ReturnType<typeof ledger>) =>
   state.update.set.mock.calls.map(([values]) => values.failureCode);
 
+/** The lookup of a lecture that is already processed; returns the conditions it was asked with. */
+function finishedVideo(source: unknown) {
+  const query: Record<string, jest.Mock> = {};
+  for (const step of ['where', 'andWhere', 'orderBy']) {
+    query[step] = jest.fn(() => query);
+  }
+  query.getOne = jest.fn(async () => source);
+  mocked(VideoRepository.createQueryBuilder).mockReturnValue(query);
+  return query;
+}
+const noFinishedVideo = () => finishedVideo(null);
+
 const transcript = {
   text: 'Olá',
   segments: [{ time: '00:01', text: 'Olá' }],
@@ -137,13 +152,14 @@ beforeEach(() => {
   delete process.env.MAX_VIDEO_MINUTES;
   mocked(VideoRepository.findOne).mockImplementation(async () => video());
   mocked(claims.claimForTranscription).mockResolvedValue(true);
-  mocked(claims.claimForAnalysis).mockResolvedValue(true);
+  mocked(claims.claimForAnalysis).mockResolvedValue(false);
+  noFinishedVideo();
   mocked(claims.completeVideo).mockResolvedValue(true);
   mocked(claims.saveTranscript).mockResolvedValue(true);
   mocked(claims.claimStale).mockResolvedValue(false);
   mocked(providers.youtubeOEmbed).mockResolvedValue({ status: 200, title: 'Aula' });
   mocked(providers.estimateDuration).mockResolvedValue({ ok: true, seconds: 600 });
-  mocked(providers.reserveDailyMinutes).mockResolvedValue(true);
+  mocked(providers.reserveDailyMinutes).mockResolvedValue('ok');
   mocked(providers.geminiTranscript).mockResolvedValue({ segments: [], missing: [] });
   mocked(providers.assembleTranscript).mockReturnValue(transcript);
   mocked(providers.supadataCaptions).mockResolvedValue(null);
@@ -158,14 +174,87 @@ describe('step A', () => {
     expect(logVideoEvent).not.toHaveBeenCalled();
   });
 
-  it('saves the transcript and leaves the analysis to step B', async () => {
+  it('saves the transcript and goes straight on to the analysis', async () => {
     await startVideoDownload(1);
+    expect(claims.claimForAnalysis).toHaveBeenCalledWith(1);
     expect(claims.saveTranscript).toHaveBeenCalledWith(
       1,
       expect.objectContaining({ provider: 'gemini', duration: 600 })
     );
     expect(createCompletion).not.toHaveBeenCalled();
     expect(providers.supadataCaptions).not.toHaveBeenCalled();
+  });
+
+  it('never refunds a saved transcript when the analysis breaks', async () => {
+    mocked(claims.claimForAnalysis).mockRejectedValue(new Error('db'));
+    const state = ledger(1);
+    await expect(startVideoDownload(1)).rejects.toThrow('db');
+    expect(state.update.set).not.toHaveBeenCalled();
+  });
+
+  it('leaves the analysis to the next poll when step A took too long', async () => {
+    const now = jest.spyOn(Date, 'now');
+    now.mockReturnValueOnce(0).mockReturnValue(161_000);
+    await startVideoDownload(1);
+    now.mockRestore();
+    expect(claims.saveTranscript).toHaveBeenCalled();
+    expect(claims.claimForAnalysis).not.toHaveBeenCalled();
+  });
+
+  it('reuses a lecture that is already processed', async () => {
+    const query = finishedVideo({
+      transcription: 'Olá',
+      duration: 600,
+      tokensUsed: 900,
+      processingProvider: 'gemini',
+      dashboard: {
+        summary: { text: 'Resumo' },
+        transcript: transcript.segments,
+        meta: { correlationId: 'vid_other', insightsStatus: 'complete' },
+      },
+    });
+    mocked(CreditTransactionRepository.findOne).mockResolvedValue({
+      id: 9,
+      amount: -5,
+    });
+    await startVideoDownload(1);
+
+    const conditions = query.andWhere.mock.calls.map(([sql]) => sql).join(' ');
+    expect(conditions).toContain(`'insightsStatus' = 'complete'`);
+    expect(conditions).toContain(`'transcript' @>`);
+    expect(claims.completeVideo).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        tokensUsed: 900,
+        creditsCost: 5,
+        dashboard: expect.objectContaining({
+          meta: { correlationId: 'vid_test', insightsStatus: 'complete' },
+        }),
+      })
+    );
+    expect(CreditTransactionRepository.update).toHaveBeenCalledWith(9, {
+      description: 'Video analysis (already processed)',
+      referenceType: 'video_ai_processing',
+      tokensUsed: null,
+    });
+    expect(providers.estimateDuration).not.toHaveBeenCalled();
+    expect(providers.reserveDailyMinutes).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse a video YouTube no longer shows', async () => {
+    const query = finishedVideo({ dashboard: { meta: {} } });
+    mocked(providers.youtubeOEmbed).mockResolvedValue({ status: 401 });
+    await startVideoDownload(1);
+    expect(query.getOne).not.toHaveBeenCalled();
+  });
+
+  it("tells the user when it is their own daily limit", async () => {
+    mocked(providers.reserveDailyMinutes).mockResolvedValue('user');
+    const state = ledger(1);
+    await startVideoDownload(1);
+    expect(state.update.set.mock.calls[0][0].errorMessage).toContain(
+      'limit of 90 minutes'
+    );
   });
 
   it('fills the missing windows from the captions', async () => {
@@ -258,7 +347,7 @@ describe('step A', () => {
   });
 
   it('tries free captions when the daily cap is reached', async () => {
-    mocked(providers.reserveDailyMinutes).mockResolvedValue(false);
+    mocked(providers.reserveDailyMinutes).mockResolvedValue('global');
     const state = ledger(1);
     await startVideoDownload(1);
     expect(providers.geminiTranscript).not.toHaveBeenCalled();
@@ -339,7 +428,7 @@ describe('step B and the reaper', () => {
     expect(claims.completeVideo).not.toHaveBeenCalled();
   });
 
-  it('never debits and never changes the ledger amount', async () => {
+  it('never changes the ledger amount', async () => {
     mocked(VideoRepository.findOne).mockImplementation(async () => video(saved));
     mocked(CreditTransactionRepository.findOne).mockResolvedValue({
       id: 9,
@@ -361,7 +450,6 @@ describe('step B and the reaper', () => {
       })
     );
     expect(createCompletion).not.toHaveBeenCalled();
-    expect(spendCredits).not.toHaveBeenCalled();
     const [, values] = mocked(CreditTransactionRepository.update).mock.calls[0];
     expect(values).not.toHaveProperty('amount');
   });

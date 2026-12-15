@@ -5,5 +5,8 @@ function minutesFromEnv(name: string, fallback: number): number {
 
 export const maxVideoMinutes = () => minutesFromEnv('MAX_VIDEO_MINUTES', 90);
 
+export const userDailyMinutes = () =>
+  minutesFromEnv('GEMINI_USER_DAILY_MINUTES', 90);
+
 export const dailyCapMinutes = () =>
   minutesFromEnv('GEMINI_DAILY_MINUTES_CAP', 120);

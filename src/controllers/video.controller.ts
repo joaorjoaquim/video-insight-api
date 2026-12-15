@@ -4,6 +4,8 @@ import {
   createVideoWithCredits,
   getVideoById,
   getVideosByUserId,
+  getVideoState,
+  getProgress,
   getVideosCountByUserId,
   startVideoDownload,
   startAnalysis,
@@ -16,7 +18,14 @@ import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
 import { buildPipelineContext } from '../lib/fail-video';
 import { vdcEnabled } from '../services/transcript-providers';
-import type { VideoEntity } from '../entities/Video';
+import type { VideoState } from '../services/video-read.service';
+
+const MAX_LIST = 100;
+const REFUSAL_STATUS = {
+  UNSUPPORTED_URL: 422,
+  TOO_MANY_IN_PROGRESS: 429,
+  INSUFFICIENT_CREDITS: 400,
+} as const;
 
 interface CreateVideoRequest {
   Body: {
@@ -77,7 +86,7 @@ function runInBackground(work: Promise<unknown>): void {
 }
 
 /** Gives the video the next push its state asks for. Every step claims the row, so extra polls do nothing. */
-async function advanceVideo(video: VideoEntity): Promise<void> {
+async function advanceVideo(video: VideoState): Promise<void> {
   if (video.status === 'completed' || video.status === 'failed') return;
 
   if (video.status === 'pending') {
@@ -94,6 +103,7 @@ async function advanceVideo(video: VideoEntity): Promise<void> {
     !!video.supadataJobId || (!!video.transcriptionId && vdcEnabled());
   if (hasJob && video.lastStage !== 'ai' && video.lastStage !== 'reaped') {
     await pollJob(video.id);
+    runInBackground(startAnalysis(video.id));
   }
 }
 
@@ -109,28 +119,26 @@ export async function createVideoHandler(
       return reply.status(401).send({ message: 'Authentication required' });
     }
 
-    const result = await createVideoWithCredits(
-      { videoUrl, userId, status: 'pending' },
-      userId
-    );
+    const result = await createVideoWithCredits(videoUrl, userId);
 
-    if (!result.success) {
-      return reply.status(400).send({
-        message: result.message || 'Failed to create video',
-      });
+    if (result.ok === false) {
+      return reply
+        .status(REFUSAL_STATUS[result.code])
+        .send({ message: result.message, code: result.code });
     }
 
-    const video = result.video!;
+    const { video, created } = result;
 
-    await logVideoEvent({
-      ctx: buildPipelineContext(video),
-      stage: 'http',
-      event: 'completed',
-      msg: 'video_create_accepted',
-      outputSummary: { videoId: video.id },
-    });
-
-    runInBackground(startVideoDownload(video.id));
+    if (created) {
+      await logVideoEvent({
+        ctx: buildPipelineContext(video),
+        stage: 'http',
+        event: 'completed',
+        msg: 'video_create_accepted',
+        outputSummary: { videoId: video.id },
+      });
+      runInBackground(startVideoDownload(video.id));
+    }
 
     return reply.status(201).send({
       ...video,
@@ -181,6 +189,8 @@ export async function getVideoHandler(
         meta: video.dashboard.meta,
       };
     }
+    // The same speech twice doubles the answer; the plain text is only for videos without timed lines.
+    if (video.dashboard?.transcript?.length) delete response.transcription;
 
     return reply.send(response);
   } catch (error) {
@@ -204,7 +214,7 @@ export async function getUserVideosHandler(
     const videos = await getVideosByUserId(
       userId,
       status,
-      limit ? parseInt(limit) : undefined,
+      Math.min(limit ? parseInt(limit) : MAX_LIST, MAX_LIST),
       offset ? parseInt(offset) : undefined
     );
 
@@ -236,7 +246,7 @@ export async function checkVideoStatusHandler(
       return reply.status(401).send({ message: 'Authentication required' });
     }
 
-    const video = await getVideoById(parseInt(id));
+    const video = await getVideoState(parseInt(id));
 
     if (!video) {
       return reply.status(404).send({ message: 'Video not found' });
@@ -272,17 +282,12 @@ export async function checkVideoStatusHandler(
       request.log.error({ err: error, videoId: video.id }, 'video_advance_failed');
     }
 
-    const updatedVideo = await getVideoById(parseInt(id));
+    const updatedVideo = await getVideoState(parseInt(id));
 
     return reply.send({
       ...updatedVideo,
-      correlationId: updatedVideo?.correlationId,
-      lastStage: updatedVideo?.lastStage,
-      failureStage: updatedVideo?.failureStage,
-      failureCode: updatedVideo?.failureCode,
-      processingProvider: updatedVideo?.processingProvider,
-      attemptCount: updatedVideo?.attemptCount,
-      message: `Video status: ${updatedVideo?.status}`,
+      ...(await getProgress(updatedVideo)),
+      message: `Video status: ${updatedVideo.status}`,
     });
   } catch (error) {
     request.log.error({ err: error }, 'video_status_failed');
@@ -302,7 +307,7 @@ export async function processVideoHandler(
       return reply.status(401).send({ message: 'Authentication required' });
     }
 
-    const video = await getVideoById(parseInt(id));
+    const video = await getVideoState(parseInt(id));
 
     if (!video) {
       return reply.status(404).send({ message: 'Video not found' });
@@ -370,7 +375,7 @@ export async function getVideoTraceHandler(
       return reply.status(401).send({ message: 'Authentication required' });
     }
 
-    const video = await getVideoById(videoId);
+    const video = await getVideoState(videoId);
     if (!video) {
       return reply.status(404).send({ message: 'Video not found' });
     }
