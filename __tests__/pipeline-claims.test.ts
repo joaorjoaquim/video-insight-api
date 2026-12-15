@@ -41,6 +41,7 @@ jest.mock('../src/lib/claim-video', () => ({
 }));
 jest.mock('../src/services/transcript-providers', () => ({
   ...jest.requireActual('../src/services/transcript-providers/youtube-url'),
+  assembleTranscript: jest.fn(),
   estimateDuration: jest.fn(),
   geminiTranscript: jest.fn(),
   mapVdcStatusToTranscript: jest.fn(),
@@ -143,7 +144,8 @@ beforeEach(() => {
   mocked(providers.youtubeOEmbed).mockResolvedValue({ status: 200, title: 'Aula' });
   mocked(providers.estimateDuration).mockResolvedValue({ ok: true, seconds: 600 });
   mocked(providers.reserveDailyMinutes).mockResolvedValue(true);
-  mocked(providers.geminiTranscript).mockResolvedValue(transcript);
+  mocked(providers.geminiTranscript).mockResolvedValue({ segments: [], missing: [] });
+  mocked(providers.assembleTranscript).mockReturnValue(transcript);
   mocked(providers.supadataCaptions).mockResolvedValue(null);
 });
 
@@ -164,6 +166,51 @@ describe('step A', () => {
     );
     expect(createCompletion).not.toHaveBeenCalled();
     expect(providers.supadataCaptions).not.toHaveBeenCalled();
+  });
+
+  it('fills the missing windows from the captions', async () => {
+    const windows = { segments: [], missing: [{ start: 0, end: 300 }] };
+    const captions = {
+      text: 'legenda',
+      provider: 'supadata',
+      segments: [{ time: '00:02', text: 'legenda' }],
+    };
+    mocked(providers.geminiTranscript).mockResolvedValue(windows);
+    mocked(providers.supadataCaptions).mockResolvedValue(captions);
+    await startVideoDownload(1);
+    expect(providers.assembleTranscript).toHaveBeenCalledWith(
+      windows,
+      captions.segments,
+      600
+    );
+    expect(logVideoEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ msg: 'transcript_holes_filled' })
+    );
+    expect(claims.saveTranscript).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ provider: 'gemini' })
+    );
+  });
+
+  it.each([
+    ['too many windows are missing', [{ start: 0, end: 300 }]],
+    ['there is too little speech', []],
+  ])('saves the captions alone when %s', async (_name, missing) => {
+    mocked(providers.geminiTranscript).mockResolvedValue({
+      segments: [],
+      missing,
+    });
+    mocked(providers.assembleTranscript).mockReturnValue(null);
+    mocked(providers.supadataCaptions).mockResolvedValue({
+      text: 'legenda',
+      provider: 'supadata',
+      segments: [{ time: '00:02', text: 'legenda' }],
+    });
+    await startVideoDownload(1);
+    expect(claims.saveTranscript).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ provider: 'supadata' })
+    );
   });
 
   it('calls a video inaccessible only when YouTube agrees', async () => {

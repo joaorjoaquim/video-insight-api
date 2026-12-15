@@ -136,7 +136,8 @@ Rules that keep it correct:
 - `failVideo` refunds inside the same transaction and ignores finished videos. Completion never debits and never changes the ledger amount: the 5 credits of the submission are the price.
 - A video untouched for 15 min (30 with a queued job) was abandoned by a killed function; the next poll settles it (`reapVideo`).
 - `GEMINI_DAILY_MINUTES_CAP` is reserved in `video_processing_logs` before any paid call. No stored reservation, no call.
-- A Gemini window gets one second attempt. `RECITATION` (the filter that blocks law read aloud) goes again as two halves. What still fails shows as `[trecho sem transcrição]`, up to 10% of the video.
+- A Gemini window refused for overload (HTTP 5xx) is asked for up to 4 times; an answer that may have been billed is repeated at most once. `RECITATION` (the filter that blocks law read aloud) goes again as two halves.
+- Windows still missing are filled from the video's own captions (`assembleTranscript`). Without captions they show as `[trecho sem transcrição]`, up to 10% of the video; above that the captions alone are used, or the video fails with a refund.
 - Both steps must fit `maxDuration` (300 s, `vercel.json`).
 
 ---

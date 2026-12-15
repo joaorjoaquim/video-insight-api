@@ -19,6 +19,7 @@ import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
 import type { VideoPipelineContext } from '../lib/video-types';
 import {
+  assembleTranscript,
   estimateDuration,
   extractYouTubeId,
   geminiTranscript,
@@ -31,6 +32,7 @@ import {
   vdcEnabled,
   vdcRequestTranscription,
   youtubeOEmbed,
+  type GeminiTranscript,
   type TranscriptResult,
 } from './transcript-providers';
 import { generateAIInsights, formatRawTranscription } from './video-ai.service';
@@ -187,6 +189,7 @@ export async function startVideoDownload(videoId: number): Promise<void> {
 async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
   const geminiDeadline = Date.now() + GEMINI_BUDGET_MS;
   const youtubeId = extractYouTubeId(ctx.videoUrl);
+  let windows: GeminiTranscript | null = null;
   let transcript: TranscriptResult | null = null;
   let duration: number | undefined;
   let capReached = false;
@@ -208,7 +211,7 @@ async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
       const reserved = await tryReserve(ctx, duration);
       capReached = reserved === false;
       if (reserved) {
-        transcript = await geminiTranscript(
+        windows = await geminiTranscript(
           ctx,
           youtubeId,
           duration,
@@ -229,16 +232,37 @@ async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
     }
   }
 
+  if (windows && !windows.missing.length) {
+    transcript = assembleTranscript(windows, null, duration);
+  }
   if (!transcript) {
     const captions = await supadataCaptions(ctx);
-    if (captions && 'jobId' in captions) {
+    const captioned = captions && 'text' in captions ? captions : null;
+
+    if (windows?.missing.length) {
+      transcript = assembleTranscript(windows, captioned?.segments, duration);
+      if (transcript) {
+        await logVideoEvent({
+          ctx,
+          stage: 'transcribe',
+          event: 'completed',
+          msg: 'transcript_holes_filled',
+          provider: 'supadata',
+          outputSummary: {
+            missing: windows.missing,
+            hasCaptions: !!captioned?.segments?.length,
+          },
+        });
+      }
+    }
+    if (!transcript && captions && 'jobId' in captions) {
       await storeJob(ctx.videoId, {
         processingProvider: 'supadata',
         supadataJobId: captions.jobId,
       });
       return;
     }
-    if (captions && 'text' in captions) transcript = captions;
+    transcript ??= captioned;
   }
 
   if (transcript) return keepTranscript(ctx, transcript, duration);

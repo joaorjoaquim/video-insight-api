@@ -1,6 +1,6 @@
 import type { VideoPipelineContext } from '../../lib/video-types';
 import { logVideoEvent } from '../../lib/log-video-event';
-import type { TranscriptResult } from './types';
+import type { TranscriptResult, TranscriptSegment } from './types';
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const FRAMES_PER_SECOND = 0.05;
@@ -12,7 +12,8 @@ const WINDOW_SECONDS = 300;
 const MIN_WINDOW_SECONDS = 60;
 const MAX_IN_FLIGHT = 8;
 const REQUEST_TIMEOUT_MS = 60_000;
-const RETRY_DELAY_MS = 4_000;
+const OVERLOAD_WAITS_MS = [4_000, 8_000, 16_000];
+const MIN_USEFUL_TIME_MS = 15_000;
 const MAX_SILENT_GAP_SECONDS = 120;
 const MAX_MISSING_RATIO = 0.1;
 const MIN_SEGMENTS = 3;
@@ -48,9 +49,21 @@ export type DurationEstimate =
   | { ok: true; seconds: number }
   | { ok: false; reason: 'rejected' | 'unavailable' };
 
+export interface GeminiTranscript {
+  segments: TimedSegment[];
+  missing: TranscriptWindow[];
+}
+
 type Outcome =
   | { kind: 'good'; segments: TimedSegment[] }
-  | { kind: 'silent' | 'transient' | 'unusable' | 'fatal' };
+  // overloaded: HTTP 5xx · dropped: no answer came back · unusable: an answer that is not the window's transcript
+  // refused: rate limit, client error, or not sent at all
+  | { kind: 'silent' | 'overloaded' | 'dropped' | 'unusable' | 'refused' };
+
+interface RequestOptions {
+  temperature?: number;
+  hint?: string;
+}
 
 interface Piece {
   window: TranscriptWindow;
@@ -255,28 +268,30 @@ const joinText = (segments: TimedSegment[]) =>
   segments.map((segment) => segment.text).join('\n');
 
 /**
- * Transcribes a public YouTube video in parallel windows. Each window has one second attempt at most. Returns null
- * when the result would not be a complete transcript, so the caller can try the next provider.
+ * Transcribes a public YouTube video in parallel windows. What may have been billed is asked for again at most once.
+ * Returns the good windows and the ones still missing, or null when there is nothing to keep.
  */
 export async function geminiTranscript(
   ctx: VideoPipelineContext,
   id: string,
   duration: number,
   deadline: number
-): Promise<TranscriptResult | null> {
+): Promise<GeminiTranscript | null> {
   if (!process.env.GEMINI_API_KEY) return null;
 
   const limit = createLimiter(MAX_IN_FLIGHT);
   const stop = new AbortController();
+  let rateLimited = false;
+  const halted = () => rateLimited || stop.signal.aborted;
 
   const request = (
     window: TranscriptWindow,
-    attempt: 1 | 2,
-    { temperature = 0, hint = '' } = {}
+    attempt: number,
+    { temperature = 0, hint = '' }: RequestOptions = {}
   ): Promise<Outcome> =>
     limit(async () => {
       const timeLeft = deadline - Date.now();
-      if (stop.signal.aborted || timeLeft <= 0) return { kind: 'transient' };
+      if (halted() || timeLeft <= 0) return { kind: 'refused' };
 
       const startedAt = Date.now();
       let httpStatus: number | undefined;
@@ -334,12 +349,17 @@ export async function geminiTranscript(
           ) {
             outcome = { kind: 'good', segments };
           } else outcome = { kind: 'unusable' };
+        } else if (httpStatus >= 500) {
+          outcome = { kind: 'overloaded' };
         } else {
-          outcome = { kind: httpStatus >= 500 ? 'transient' : 'fatal' };
+          // After a rate limit the requests in flight still finish: their windows are paid for and worth keeping.
+          if (httpStatus === 429) rateLimited = true;
+          else stop.abort();
+          outcome = { kind: 'refused' };
         }
       } catch (error) {
         errorMessage = error instanceof Error ? error.message : 'Request failed';
-        outcome = { kind: 'transient' };
+        outcome = { kind: 'dropped' };
       }
 
       const good = outcome.kind === 'good';
@@ -374,28 +394,43 @@ export async function geminiTranscript(
       return outcome;
     });
 
-  const toPiece = (window: TranscriptWindow, outcome: Outcome): Piece => {
-    if (outcome.kind === 'fatal') stop.abort();
-    return {
-      window,
-      segments: outcome.kind === 'good' ? outcome.segments : null,
-    };
+  /** Repeats what Google refused for being overloaded, which reports no tokens. The wait holds no request slot. */
+  const ask = async (
+    window: TranscriptWindow,
+    firstAttempt = 1,
+    options: RequestOptions = {}
+  ): Promise<Outcome> => {
+    for (let tries = 0; ; tries++) {
+      const outcome = await request(window, firstAttempt + tries, options);
+      if (outcome.kind !== 'overloaded') return outcome;
+
+      const wait = OVERLOAD_WAITS_MS[tries];
+      const worthIt = deadline - Date.now() > wait + MIN_USEFUL_TIME_MS;
+      if (wait === undefined || !worthIt || halted()) return outcome;
+      await sleep(wait);
+    }
   };
+
+  const toPiece = (window: TranscriptWindow, outcome: Outcome): Piece => ({
+    window,
+    segments: outcome.kind === 'good' ? outcome.segments : null,
+  });
 
   const transcribeWindow = async (
     window: TranscriptWindow
   ): Promise<Piece[]> => {
-    const first = await request(window, 1);
-    if (first.kind === 'transient' && !stop.signal.aborted) {
-      await sleep(RETRY_DELAY_MS);
-      return [toPiece(window, await request(window, 2))];
+    const first = await ask(window);
+    if (first.kind === 'dropped' && !halted()) {
+      // A lost answer may have been billed, so the window gets this one repeat and nothing after it.
+      await sleep(OVERLOAD_WAITS_MS[0]);
+      return [toPiece(window, await ask(window, 2))];
     }
-    if (first.kind === 'unusable' && !stop.signal.aborted) {
+    if (first.kind === 'unusable' && !halted()) {
       // Google blocks output that looks like published text (RECITATION), which happens when a lecture reads the law
       // aloud. Shorter pieces at a higher temperature get through.
       return Promise.all(
         halves(window, duration).map(async (half) =>
-          toPiece(half, await request(half, 2, { temperature: 1 }))
+          toPiece(half, await ask(half, 2, { temperature: 1 }))
         )
       );
     }
@@ -407,14 +442,6 @@ export async function geminiTranscript(
   ).flat();
   if (stop.signal.aborted) return null;
 
-  const missingSeconds = pieces
-    .filter((piece) => !piece.segments)
-    .reduce(
-      (sum, { window }) => sum + (window.end ?? duration) - window.start,
-      0
-    );
-  if (missingSeconds > duration * MAX_MISSING_RATIO) return null;
-
   await fixTranslatedPieces(pieces, request);
 
   const seen = new Set<string>();
@@ -425,19 +452,63 @@ export async function geminiTranscript(
       const key = `${seconds} ${text}`;
       return !seen.has(key) && seen.add(key);
     });
+  if (!segments.length) return null;
+
+  return {
+    segments,
+    missing: pieces
+      .filter((piece) => !piece.segments)
+      .map((piece) => piece.window),
+  };
+}
+
+/**
+ * Builds the transcript out of the Gemini windows, taking the missing ones from the video's own captions. Returns null
+ * when the result would still not be a complete transcript, so the caller can use the captions alone or fail.
+ */
+export function assembleTranscript(
+  gemini: GeminiTranscript,
+  captions: TranscriptSegment[] | null | undefined,
+  duration: number
+): TranscriptResult | null {
+  const endOf = (window: TranscriptWindow) => window.end ?? duration + 30;
+  const isIn = (window: TranscriptWindow) => (segment: TimedSegment) =>
+    segment.seconds >= window.start && segment.seconds < endOf(window);
+
+  let lines = (captions ?? []).map(({ time, text }) => {
+    const [minutes, seconds] = time.split(':').map(Number);
+    return { time, seconds: minutes * 60 + seconds, text };
+  });
+  const spoken = detectLanguage(joinText(gemini.segments));
+  const captioned = detectLanguage(joinText(lines));
+  if (spoken && captioned && spoken !== captioned) lines = [];
+
+  const filled = gemini.missing.filter((window) => lines.some(isIn(window)));
+  const holes = gemini.missing.filter((window) => !filled.includes(window));
+  const missingSeconds = holes.reduce(
+    (sum, window) => sum + (window.end ?? duration) - window.start,
+    0
+  );
+  if (missingSeconds > duration * MAX_MISSING_RATIO) return null;
+
+  const inFilled = (segment: TimedSegment) =>
+    filled.some((window) => isIn(window)(segment));
+  const segments = [
+    // A window may run a few lines past its end, into speech the captions now cover.
+    ...gemini.segments.filter((segment) => !inFilled(segment)),
+    ...lines.filter(inFilled),
+  ].sort((a, b) => a.seconds - b.seconds);
   if (segments.length < MIN_SEGMENTS) return null;
 
-  const holes = pieces
-    .filter((piece) => !piece.segments)
-    .map(({ window }) => ({
-      time: formatTime(window.start),
-      seconds: window.start,
-      text: HOLE_TEXT,
-    }));
+  const markers = holes.map(({ start }) => ({
+    time: formatTime(start),
+    seconds: start,
+    text: HOLE_TEXT,
+  }));
 
   return {
     text: joinText(segments),
-    segments: [...segments, ...holes]
+    segments: [...segments, ...markers]
       .sort((a, b) => a.seconds - b.seconds)
       .map(({ time, text }) => ({ time, text })),
     provider: 'gemini',
@@ -450,8 +521,8 @@ async function fixTranslatedPieces(
   pieces: Piece[],
   request: (
     window: TranscriptWindow,
-    attempt: 2,
-    options: { hint: string }
+    attempt: number,
+    options: RequestOptions
   ) => Promise<Outcome>
 ): Promise<void> {
   const languages = pieces.map((piece) =>

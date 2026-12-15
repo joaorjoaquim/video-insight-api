@@ -10,6 +10,7 @@ jest.mock('../src/config/db.config', () => ({
 import { logVideoEvent } from '../src/lib/log-video-event';
 import { connectionSource } from '../src/config/db.config';
 import {
+  assembleTranscript,
   detectLanguage,
   durationFromTokens,
   estimateDuration,
@@ -199,6 +200,8 @@ describe('windows and parsing', () => {
 });
 
 describe('geminiTranscript', () => {
+  const MIDDLE = [{ start: 300, end: 600 }];
+
   it('asks once per window and joins the answers in order', async () => {
     const sent = gemini(900, () => undefined);
     const result = await transcribe(900);
@@ -209,20 +212,32 @@ describe('geminiTranscript', () => {
       [600, null],
     ]);
     expect(sent.every((request) => request.temperature === 0)).toBe(true);
-    expect(result.provider).toBe('gemini');
-    expect(result.segments).toHaveLength(30);
-    expect(result.segments.map((s) => s.time)).toEqual(
-      [...result.segments.map((s) => s.time)].sort()
+    expect(result.missing).toEqual([]);
+    expect(result.segments.map((s) => s.seconds)).toEqual(
+      Array.from({ length: 30 }, (_, i) => i * 30)
     );
   });
 
-  it('repeats a window once when Google is overloaded', async () => {
-    const sent = gemini(900, ({ start }, nth) =>
-      start === 300 && nth === 0 ? json(503) : undefined
+  it('keeps asking while Google is overloaded, up to 4 times', async () => {
+    let sent = gemini(900, ({ start }, nth) =>
+      start === 300 && nth < 3 ? json(503) : undefined
     );
-    const result = await transcribe(900);
-    expect(sent).toHaveLength(4);
-    expect(result.segments).toHaveLength(30);
+    let result = await transcribe(900);
+    expect(sent.filter((request) => request.start === 300)).toHaveLength(4);
+    expect(result.missing).toEqual([]);
+
+    sent = gemini(900, ({ start }) => (start === 300 ? json(503) : undefined));
+    result = await transcribe(900);
+    expect(sent.filter((request) => request.start === 300)).toHaveLength(4);
+    expect(result.missing).toEqual(MIDDLE);
+  });
+
+  it('stops repeating when the deadline is close', async () => {
+    const sent = gemini(900, ({ start }) =>
+      start === 300 ? json(503) : undefined
+    );
+    await geminiTranscript(ctx, ID, 900, Date.now() + 18_000);
+    expect(sent.filter((request) => request.start === 300)).toHaveLength(1);
   });
 
   it('splits a blocked window in two halves at temperature 1', async () => {
@@ -234,7 +249,30 @@ describe('geminiTranscript', () => {
       expect.objectContaining({ start: 300, end: 450, temperature: 1 }),
       expect.objectContaining({ start: 450, end: 600, temperature: 1 }),
     ]);
-    expect(result.segments).toHaveLength(30);
+    expect(result.missing).toEqual([]);
+  });
+
+  it('still splits a window that was overloaded first, and only loses the bad half', async () => {
+    gemini(900, ({ start, end }, nth) => {
+      if (start === 300 && end === 600) {
+        return nth === 0 ? json(503) : answer('', 'RECITATION');
+      }
+      return start === 450 ? answer('', 'RECITATION') : undefined;
+    });
+    const result = await transcribe(900);
+    expect(result.missing).toEqual([{ start: 450, end: 600 }]);
+  });
+
+  it('repeats a lost answer once and never splits it', async () => {
+    const sent = gemini(900, ({ start }, nth) => {
+      if (start !== 300) return undefined;
+      if (nth === 0) throw new Error('timeout');
+      return answer('', 'RECITATION');
+    });
+    const result = await transcribe(900);
+    expect(sent.filter((request) => request.start === 300)).toHaveLength(2);
+    expect(sent.some((request) => request.start === 450)).toBe(false);
+    expect(result.missing).toEqual(MIDDLE);
   });
 
   it.each([
@@ -252,42 +290,31 @@ describe('geminiTranscript', () => {
     expect(result.segments).toHaveLength(30);
   });
 
-  it('shows a hole in a long video when a window fails twice', async () => {
-    const sent = gemini(5400, ({ start }) =>
-      start === 1200 ? json(503) : undefined
-    );
-    const result = await transcribe(5400);
-    expect(sent.filter((request) => request.start === 1200)).toHaveLength(2);
-    const holes = result.segments.filter((s) => s.text.includes('trecho sem'));
-    expect(holes).toEqual([
-      { time: '20:00', text: '[trecho sem transcrição]' },
-    ]);
-    expect(result.text).not.toContain('trecho sem');
-  });
-
-  it('gives up on a short video when a window fails twice', async () => {
-    gemini(600, ({ start }) => (start === 300 ? json(503) : undefined));
-    expect(await transcribe(600)).toBeNull();
-  });
-
   it('counts a silent window as missing without asking again', async () => {
-    const sent = gemini(600, ({ start }) =>
+    const sent = gemini(900, ({ start }) =>
       start === 300 ? answer('') : undefined
     );
-    expect(await transcribe(600)).toBeNull();
-    expect(sent).toHaveLength(2);
+    expect((await transcribe(900)).missing).toEqual(MIDDLE);
+    expect(sent).toHaveLength(3);
   });
 
-  it('stops at the first rate limit', async () => {
-    // One window of 18 is under the 10% of holes, so only the rate limit itself can discard the rest.
+  it('after a rate limit sends nothing new and keeps the windows in flight', async () => {
     const sent = gemini(5400, ({ start }) =>
       start === 300 ? json(429) : undefined
     );
-    expect(await transcribe(5400)).toBeNull();
-    expect(sent.filter((request) => request.start === 300)).toHaveLength(1);
+    const result = await transcribe(5400);
+    expect(sent.length).toBeLessThan(18);
+    expect(result.segments.length).toBeGreaterThan(0);
+    expect(result.segments.length).toBe((sent.length - 1) * 10);
+    expect(result.missing).toHaveLength(18 - (sent.length - 1));
     expect(logVideoEvent).toHaveBeenCalledWith(
       expect.objectContaining({ errorCode: 'PROVIDER_RATE_LIMITED' })
     );
+  });
+
+  it('gives everything up when Google refuses the request itself', async () => {
+    gemini(900, ({ start }) => (start === 300 ? json(400) : undefined));
+    expect(await transcribe(900)).toBeNull();
   });
 
   it('asks again, naming the language, for a window that came translated', async () => {
@@ -297,7 +324,7 @@ describe('geminiTranscript', () => {
     const result = await transcribe(900);
     expect(sent).toHaveLength(4);
     expect(sent[3].prompt).toContain('The speaker talks in Portuguese.');
-    expect(result.text).not.toContain(EN);
+    expect(result.segments.some((s) => s.text.includes(EN))).toBe(false);
   });
 
   it('keeps the translated window when the second answer fails', async () => {
@@ -306,8 +333,8 @@ describe('geminiTranscript', () => {
       return nth === 0 ? answer(speech(start, end, EN)) : json(429);
     });
     const result = await transcribe(900);
-    expect(result.segments).toHaveLength(30);
-    expect(result.text).toContain(EN);
+    expect(result.missing).toEqual([]);
+    expect(result.segments.some((s) => s.text.includes(EN))).toBe(true);
   });
 
   it('never runs more than 8 requests at once', async () => {
@@ -331,6 +358,62 @@ describe('geminiTranscript', () => {
     delete process.env.GEMINI_API_KEY;
     expect(await transcribe(900)).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('assembleTranscript', () => {
+  const spoken = (start: number, end: number) => parseTranscript(speech(start, end));
+  const captions = (start: number, end: number, text = 'legenda') =>
+    parseTranscript(speech(start, end, text)).map((s) => ({
+      time: s.time,
+      text: s.text,
+    }));
+  const missing = [{ start: 300, end: 600 }];
+
+  it('takes only the missing window from the captions', () => {
+    const result = assembleTranscript(
+      { segments: [...spoken(0, 300), ...spoken(600, 900)], missing },
+      captions(0, 900),
+      900
+    );
+    expect(result.provider).toBe('gemini');
+    expect(result.segments).toHaveLength(30);
+    const fromCaptions = result.segments.filter((s) => s.text.includes('legenda'));
+    expect(fromCaptions.map((s) => s.time)).toEqual(
+      spoken(300, 600).map((s) => s.time)
+    );
+  });
+
+  it('drops the lines that spilled into a filled window', () => {
+    const result = assembleTranscript(
+      { segments: [...spoken(0, 330), ...spoken(600, 900)], missing },
+      captions(0, 900),
+      900
+    );
+    expect(result.segments.filter((s) => s.time === '05:00')).toHaveLength(1);
+  });
+
+  it('ignores captions in another language', () => {
+    const gemini = { segments: [...spoken(0, 300), ...spoken(600, 900)], missing };
+    expect(assembleTranscript(gemini, captions(0, 900, EN), 900)).toBeNull();
+  });
+
+  it('shows a hole up to 10% of the video and refuses more', () => {
+    const long = { segments: [...spoken(0, 300), ...spoken(600, 5400)], missing };
+    const result = assembleTranscript(long, null, 5400);
+    expect(result.segments.filter((s) => s.text.includes('trecho sem'))).toEqual([
+      { time: '05:00', text: '[trecho sem transcrição]' },
+    ]);
+    expect(result.text).not.toContain('trecho sem');
+
+    const short = { segments: spoken(0, 300), missing: [{ start: 300, end: null }] };
+    expect(assembleTranscript(short, null, 600)).toBeNull();
+  });
+
+  it('refuses a video with almost no speech', () => {
+    expect(
+      assembleTranscript({ segments: spoken(0, 60), missing: [] }, null, 60)
+    ).toBeNull();
   });
 });
 
