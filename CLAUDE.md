@@ -299,5 +299,5 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 - **Payment integration** — wallet "Buy Credits" button links to earn-credits section; no payment processor wired (Stripe, etc.).
 - **Admin UI** — promo code management is API-only (no dashboard).
 - **No WebSocket / real-time push** — video status updates require client polling (`GET /video/:id/status` every 10s).
-- **Low test coverage** — only `__tests__/video.test.ts` exists. Auth, credits, promo, referral, and GitHub claim flows have zero test coverage.
+- **Tests** — `npx jest` needs no database (12 suites). What only a real Postgres can prove (locks, indexes, deletion) runs from the workspace: `scripts/api-*-check.ts`.
 - **GET /video has no pagination** — returns all user videos in one query. Acceptable for typical usage but should add cursor pagination if video counts grow significantly.
