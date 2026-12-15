@@ -58,7 +58,7 @@ src/
 │   ├── video-read.service.ts             # Light reads for the list and the status, progress of a video
 │   ├── video-pipeline.service.ts         # Step A (transcript), step B (analysis), job polling, reaper, referral trigger
 │   ├── transcript-providers/             # gemini, supadata, videodowncut (flag), daily cap, YouTube URL parsing
-│   ├── video-ai.service.ts               # OpenAI integration
+│   ├── analysis/                         # Transcript → summary, parts and points with evidence (prompts, models, quotes)
 │   ├── github.service.ts                 # GitHub API: verify star/fork, pagination, reward amounts
 │   ├── promo.service.ts                  # Promo code redemption (DB transaction), admin create/list
 │   └── cron.service.ts                   # runExpirePromoCodes, runWeeklyCreditRestore
@@ -131,11 +131,13 @@ Cron routes: `Authorization: Bearer <CRON_SECRET>` header (Vercel injects automa
 `pending → transcribing → completed | failed`; `lastStage` tells where a `transcribing` video is: `transcribe`, `job` (queued at a provider), `transcribed`, `ai`, `reaped`.
 
 1. **Step A** (`startVideoDownload`, in background after `POST /video` or the first status poll): oEmbed title → free token count for the duration → limits → Gemini in parallel 5-min windows → Supadata captions → VideoDownCut only with `VDC_ENABLED=true`. Ends in `transcribed`, `job` or `failed`.
-2. **Step B** (`startAnalysis`, right after step A in the same function; the next status poll starts it if step A ran long): OpenAI analysis. If it fails or runs out of time the video completes with the transcript only (`meta.insightsStatus = 'degraded'`).
+2. **Step B** (`startAnalysis`, right after step A in the same function; the next status poll starts it if step A ran long): the analysis (`services/analysis/`): an outline of the whole transcript, then the points of each part in parallel. Models in order: Gemini, its sibling, Gemini again, OpenAI. If it fails the credits go back (`ANALYSIS_FAILED`) and the transcript stays, so sending the link again only redoes this step.
 
-A lecture that another video already finished (same YouTube id, transcribed by Gemini, complete analysis, no hole) is copied instead of processed (`reuseFinishedVideo`).
+A video somebody already had processed (same YouTube id, transcribed by Gemini, no hole) is not sent to Gemini again (`reuseVideo`): the whole result is copied when the analysis is complete, in the same language and not older than `PROMPT_VERSION`; otherwise only its transcript is, and the analysis runs.
 
 Rules that keep it correct:
+- The analysis is written in the language of the person (`dashboard.meta.language`, written at submission, default `pt-BR`), not of the video. A point goes out only if its quote is found in the transcript, and the quote shown is the transcript's own text. No time is ever estimated: a line without one has `time: ""`, and what depends on it has no `startSeconds`.
+- Every paid call is counted first: minutes of video (`reserveDailyMinutes`) and analyses (`reserveAnalysis`: 20 a day per person, 150 for everybody).
 - The list and the status never select `transcription` or `dashboard` (`video-read.service.ts`): they are most of a row's weight, and the status is polled.
 - A submission runs under an advisory lock per user: debit, video and ledger row commit together, the same link in progress is returned instead of charged again, and at most 3 videos run at a time.
 - The function runs in `gru1`, next to the database (`vercel.json`). `Server-Timing` on every answer is the time spent in the API.

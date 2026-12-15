@@ -45,13 +45,17 @@ export function saveTranscript(
     segments: Array<{ time: string; text: string }>;
     provider: string;
     duration?: number;
+    language: string;
   }
 ): Promise<boolean> {
   return claim(
     videoId,
     {
       transcription: transcript.text,
-      dashboard: { transcript: transcript.segments },
+      dashboard: {
+        transcript: transcript.segments,
+        meta: { language: transcript.language },
+      },
       processingProvider: transcript.provider,
       ...(transcript.duration && { duration: transcript.duration }),
       lastStage: 'transcribed',

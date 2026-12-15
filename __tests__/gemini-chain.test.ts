@@ -19,6 +19,7 @@ import {
   parseTranscript,
   planWindows,
   pollSupadataJob,
+  reserveAnalysis,
   reserveDailyMinutes,
   supadataCaptions,
   vdcCheckTranscriptionStatusOnce,
@@ -474,6 +475,40 @@ describe('reserveDailyMinutes', () => {
     expect(await reserveDailyMinutes(ctx, 300)).toBe('user');
     expect(manager.insert).not.toHaveBeenCalled();
     delete process.env.GEMINI_USER_DAILY_MINUTES;
+  });
+});
+
+describe('reserveAnalysis', () => {
+  const database = (used: number, mine = 0) => {
+    const manager = {
+      query: jest.fn(async (sql: string) =>
+        sql.includes('COUNT') ? [{ used, mine }] : []
+      ),
+      insert: jest.fn(),
+    };
+    (connectionSource.transaction as jest.Mock).mockImplementation(
+      (run: (m: typeof manager) => unknown) => run(manager)
+    );
+    return manager;
+  };
+
+  it('counts up to 150 a day, under the lock', async () => {
+    const manager = database(149, 19);
+    expect(await reserveAnalysis(ctx)).toBe('ok');
+    expect(manager.query.mock.calls[0][0]).toContain('pg_advisory_xact_lock');
+    expect(manager.insert).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses the 151st and stores nothing', async () => {
+    const manager = database(150);
+    expect(await reserveAnalysis(ctx)).toBe('global');
+    expect(manager.insert).not.toHaveBeenCalled();
+  });
+
+  it("refuses one person's 21st, so nobody uses up everyone's", async () => {
+    const manager = database(20, 20);
+    expect(await reserveAnalysis(ctx)).toBe('user');
+    expect(manager.insert).not.toHaveBeenCalled();
   });
 });
 

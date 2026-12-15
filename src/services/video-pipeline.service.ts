@@ -3,7 +3,11 @@ import { UserRepository } from '../repositories/user.repository';
 import { VideoEntity } from '../entities/Video';
 import { CreditTransactionRepository } from '../repositories/credit-transaction.repository';
 import { TransactionType } from '../entities/CreditTransaction';
-import { maxVideoMinutes, userDailyMinutes } from '../config/pipeline-limits';
+import {
+  maxVideoMinutes,
+  userDailyAnalyses,
+  userDailyMinutes,
+} from '../config/pipeline-limits';
 import { grantCreditsInternal } from './credit.service';
 import {
   claimForAnalysis,
@@ -14,6 +18,7 @@ import {
   storeJob,
 } from '../lib/claim-video';
 import { generateCorrelationId } from '../lib/generate-correlation-id';
+import { untimedLines } from '../lib/untimed-lines';
 import { buildPipelineContext, failVideo } from '../lib/fail-video';
 import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
@@ -26,6 +31,7 @@ import {
   geminiTranscript,
   mapVdcStatusToTranscript,
   pollSupadataJob,
+  reserveAnalysis,
   reserveDailyMinutes,
   supadataCaptions,
   vdcCheckTranscriptionStatusOnce,
@@ -36,13 +42,18 @@ import {
   type GeminiTranscript,
   type TranscriptResult,
 } from './transcript-providers';
-import { generateAIInsights, formatRawTranscription } from './video-ai.service';
+import { analyzeTranscript, toSeconds } from './analysis/analyze';
+import { PROMPT_VERSION, type AnalysisLanguage } from './analysis/prompts';
 import { SUMMARY_COLUMNS } from './video-read.service';
 
 // Both steps run inside one 300 s function (vercel.json), so each leaves room for the calls that follow it.
 const GEMINI_BUDGET_MS = 150_000;
 const ANALYSIS_BUDGET_MS = 120_000;
 const ANALYZE_IN_PLACE_MS = 160_000;
+
+/** The language the analysis is written in: the person's, kept in the row since the submission. */
+const languageOf = (video: VideoEntity): AnalysisLanguage =>
+  video.dashboard?.meta?.language ?? 'pt-BR';
 
 export async function getVideoById(id: number): Promise<VideoEntity | null> {
   return await VideoRepository.findOne({ where: { id } });
@@ -95,7 +106,7 @@ export async function startVideoDownload(videoId: number): Promise<void> {
   const startedAt = Date.now();
   if (!(await claimForTranscription(videoId))) return;
 
-  await runInContext(videoId, async (ctx) => {
+  await runInContext(videoId, async (ctx, video) => {
     try {
       await incrementAttempt(videoId);
       await logVideoEvent({
@@ -104,7 +115,7 @@ export async function startVideoDownload(videoId: number): Promise<void> {
         event: 'started',
         msg: 'download_pipeline_started',
       });
-      await transcribeVideo(ctx);
+      await transcribeVideo(ctx, languageOf(video));
     } catch (error) {
       await logVideoEvent({
         ctx,
@@ -122,12 +133,15 @@ export async function startVideoDownload(videoId: number): Promise<void> {
     }
   });
 
-  // Go on without waiting for a poll, so the video finishes even with the tab closed. Outside the block above: an
-  // error in the analysis must not refund a video whose transcript is already saved.
+  // Go on without waiting for a poll, so the video finishes even with the tab closed. Outside the block above: the
+  // analysis settles its own failures.
   if (Date.now() - startedAt < ANALYZE_IN_PLACE_MS) await startAnalysis(videoId);
 }
 
-async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
+async function transcribeVideo(
+  ctx: VideoPipelineContext,
+  language: AnalysisLanguage
+): Promise<void> {
   const geminiDeadline = Date.now() + GEMINI_BUDGET_MS;
   const youtubeId = extractYouTubeId(ctx.videoUrl);
   let windows: GeminiTranscript | null = null;
@@ -143,7 +157,7 @@ async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
       ...(page.thumbnail && { thumbnail: page.thumbnail }),
     });
 
-    if (page.status === 200 && (await reuseFinishedVideo(ctx, youtubeId))) {
+    if (page.status === 200 && (await reuseVideo(ctx, youtubeId, language))) {
       return;
     }
 
@@ -210,7 +224,7 @@ async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
     transcript ??= captioned;
   }
 
-  if (transcript) return keepTranscript(ctx, transcript, duration);
+  if (transcript) return keepTranscript(ctx, transcript, language, duration);
   if (vdcEnabled() && (await startVdcJob(ctx))) return;
 
   await failVideo(
@@ -232,41 +246,80 @@ async function transcribeVideo(ctx: VideoPipelineContext): Promise<void> {
   );
 }
 
-/** A public lecture somebody already had processed is ready at once: nothing is transcribed or analyzed again. */
-async function reuseFinishedVideo(
+/**
+ * A public video somebody already had processed costs nothing again: the whole result when it is in the same language,
+ * or else its transcript, with only the analysis left to do.
+ */
+async function reuseVideo(
   ctx: VideoPipelineContext,
-  youtubeId: string
+  youtubeId: string,
+  language: AnalysisLanguage
 ): Promise<boolean> {
-  const source = await VideoRepository.createQueryBuilder('video')
-    .where('video.videoId = :youtubeId AND video.id <> :id', {
-      youtubeId,
-      id: ctx.videoId,
-    })
+  const transcribed = () =>
+    VideoRepository.createQueryBuilder('video')
+      .where('video.videoId = :youtubeId AND video.id <> :id', {
+        youtubeId,
+        id: ctx.videoId,
+      })
+      .andWhere(`video.processingProvider = 'gemini'`)
+      .andWhere(`video.transcription IS NOT NULL`)
+      .andWhere(`video.dashboard->'transcript'->0 IS NOT NULL`)
+      .andWhere(`NOT (video.dashboard->'transcript' @> :hole::jsonb)`, {
+        hole: JSON.stringify([{ text: HOLE_TEXT }]),
+      })
+      .orderBy('video.id', 'DESC');
+
+  const finished = await transcribed()
     .andWhere(`video.status = 'completed'`)
-    .andWhere(`video.processingProvider = 'gemini'`)
     .andWhere(`video.dashboard->'meta'->>'insightsStatus' = 'complete'`)
-    .andWhere(`NOT (video.dashboard->'transcript' @> :hole::jsonb)`, {
-      hole: JSON.stringify([{ text: HOLE_TEXT }]),
-    })
-    .orderBy('video.id', 'DESC')
+    .andWhere(`video.dashboard->'meta'->>'language' = :language`, { language })
+    .andWhere(
+      `(video.dashboard->'meta'->>'promptVersion')::int >= :version`,
+      { version: PROMPT_VERSION }
+    )
     .getOne();
+  if (finished) {
+    await finishVideo(
+      ctx,
+      {
+        transcription: finished.transcription,
+        duration: finished.duration,
+        tokensUsed: finished.tokensUsed,
+        processingProvider: finished.processingProvider,
+        dashboard: {
+          ...finished.dashboard,
+          meta: {
+            ...finished.dashboard.meta,
+            correlationId: ctx.correlationId,
+          },
+        },
+      },
+      { description: 'Video analysis (already processed)', tokensUsed: null },
+      'video_reused'
+    );
+    return true;
+  }
+
+  const source = await transcribed().getOne();
   if (!source) return false;
 
-  await finishVideo(
-    ctx,
-    {
-      transcription: source.transcription,
-      duration: source.duration,
-      tokensUsed: source.tokensUsed,
-      processingProvider: source.processingProvider,
-      dashboard: {
-        ...source.dashboard,
-        meta: { ...source.dashboard.meta, correlationId: ctx.correlationId },
-      },
-    },
-    { description: 'Video analysis (already processed)', tokensUsed: null },
-    'transcript_reused'
-  );
+  const saved = await saveTranscript(ctx.videoId, {
+    text: source.transcription,
+    segments: source.dashboard.transcript,
+    provider: source.processingProvider,
+    duration: source.duration ?? undefined,
+    language,
+  });
+  if (saved) {
+    await logVideoEvent({
+      ctx,
+      stage: 'transcribe',
+      event: 'completed',
+      msg: 'transcript_reused',
+      provider: source.processingProvider,
+      outputSummary: { fromVideoId: source.id },
+    });
+  }
   return true;
 }
 
@@ -299,24 +352,20 @@ async function failTooLong(ctx: VideoPipelineContext): Promise<void> {
   });
 }
 
-function toSeconds(time: string): number {
-  const [minutes, seconds] = time.split(':').map(Number);
-  return minutes * 60 + seconds;
-}
-
 async function keepTranscript(
   ctx: VideoPipelineContext,
   transcript: TranscriptResult,
+  language: AnalysisLanguage,
   knownDuration?: number
 ): Promise<void> {
   const duration = transcript.duration ?? knownDuration;
   const segments = transcript.segments?.length
     ? transcript.segments
-    : formatRawTranscription(transcript.text, duration);
+    : untimedLines(transcript.text);
 
-  // Providers other than Gemini do not tell the duration beforehand; the last line does.
-  const lastSegment = segments[segments.length - 1];
-  if (lastSegment && toSeconds(lastSegment.time) > maxVideoMinutes() * 60) {
+  // Providers other than Gemini do not tell the duration beforehand; the last line does, when it has a time.
+  const length = toSeconds(segments[segments.length - 1]?.time ?? '') ?? duration;
+  if (length && length > maxVideoMinutes() * 60) {
     return failTooLong(ctx);
   }
 
@@ -325,6 +374,7 @@ async function keepTranscript(
     segments,
     provider: transcript.provider,
     duration,
+    language,
   });
   if (!saved) return;
 
@@ -374,7 +424,12 @@ export async function pollJob(videoId: number): Promise<void> {
       });
       return;
     }
-    await keepTranscript(ctx, result, video.duration ?? undefined);
+    await keepTranscript(
+      ctx,
+      result,
+      languageOf(video),
+      video.duration ?? undefined
+    );
   });
 }
 
@@ -393,12 +448,6 @@ export async function startAnalysis(videoId: number): Promise<void> {
   if (!(await claimForAnalysis(videoId))) return;
 
   await runInContext(videoId, async (ctx, video) => {
-    await logVideoEvent({
-      ctx,
-      stage: 'ai',
-      event: 'started',
-      msg: 'analysis_started',
-    });
     await completeWithTranscript(ctx, video);
   });
 }
@@ -412,7 +461,7 @@ export async function reapVideo(videoId: number): Promise<boolean> {
 
   await runInContext(videoId, async (ctx, video) => {
     if (video.transcription) {
-      await completeWithTranscript(ctx, video, { skipAi: true });
+      await failAnalysis(ctx);
       return;
     }
     await failVideo(ctx, {
@@ -426,47 +475,60 @@ export async function reapVideo(videoId: number): Promise<boolean> {
 
 async function completeWithTranscript(
   ctx: VideoPipelineContext,
-  video: VideoEntity,
-  { skipAi = false } = {}
+  video: VideoEntity
 ): Promise<void> {
-  const provider = video.processingProvider;
-  let aiDashboard: Record<string, unknown> = {};
-  let tokensUsed = 0;
-  let insightsStatus: 'complete' | 'degraded' = 'degraded';
+  const language = languageOf(video);
+  const segments = video.dashboard?.transcript ?? [];
+  let analysis: Awaited<ReturnType<typeof analyzeTranscript>>;
 
-  if (!skipAi) {
-    try {
-      const aiResult = await generateAIInsights(
-        video.transcription,
-        ctx,
-        Date.now() + ANALYSIS_BUDGET_MS
-      );
-      aiDashboard = aiResult.dashboard;
-      tokensUsed = aiResult.tokensUsed;
-      insightsStatus = 'complete';
-    } catch (aiError) {
-      await logVideoEvent({
-        ctx,
+  try {
+    const reserved = await reserveAnalysis(ctx);
+    if (reserved !== 'ok') {
+      await failVideo(ctx, {
         stage: 'ai',
-        event: 'failed',
-        msg: 'openai_insights_failed_degraded_complete',
-        errorMessage:
-          aiError instanceof Error ? aiError.message : 'AI processing failed',
-        errorCode: 'OPENAI_FAILED',
+        code: 'DAILY_CAP_REACHED',
+        message:
+          reserved === 'user'
+            ? `You reached today's limit of ${userDailyAnalyses()} summaries, try again tomorrow`
+            : 'Daily processing limit reached, try again tomorrow',
       });
+      return;
     }
+    analysis = await analyzeTranscript({
+      segments,
+      title: video.title,
+      language,
+      duration: video.duration,
+      ctx,
+      deadline: Date.now() + ANALYSIS_BUDGET_MS,
+    });
+  } catch (error) {
+    await logVideoEvent({
+      ctx,
+      stage: 'ai',
+      event: 'failed',
+      msg: 'analysis_failed',
+      errorMessage: error instanceof Error ? error.message : 'Unknown error',
+      errorCode: 'ANALYSIS_FAILED',
+    });
+    return failAnalysis(ctx);
   }
 
+  const { dashboard, tokensUsed, model, complete } = analysis;
+  const insightsStatus = complete ? 'complete' : 'partial';
   await finishVideo(
     ctx,
     {
       dashboard: {
-        ...aiDashboard,
-        transcript: video.dashboard?.transcript ?? [],
+        ...dashboard,
+        transcript: segments,
         meta: {
           correlationId: ctx.correlationId,
           insightsStatus,
-          transcriptProvider: provider,
+          promptVersion: PROMPT_VERSION,
+          language,
+          model,
+          transcriptProvider: video.processingProvider,
         },
       },
       tokensUsed,
@@ -479,6 +541,15 @@ async function completeWithTranscript(
       transcriptLength: video.transcription.length,
     }
   );
+}
+
+/** Nobody pays for a video without its summary. The transcript stays, so sending the link again only redoes this. */
+async function failAnalysis(ctx: VideoPipelineContext): Promise<void> {
+  await failVideo(ctx, {
+    stage: 'ai',
+    code: 'ANALYSIS_FAILED',
+    message: 'The transcript is ready, but the summary could not be made',
+  });
 }
 
 async function finishVideo(

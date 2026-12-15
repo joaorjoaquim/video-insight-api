@@ -90,5 +90,5 @@ async function analysisProgress(videoId: number): Promise<number> {
     `SELECT EXTRACT(EPOCH FROM now() - "updatedAt")::float AS seconds FROM videos WHERE id = $1`,
     [videoId]
   );
-  return 75 + Math.min(20, Math.max(0, Math.round((row.seconds / 30) * 20)));
+  return 75 + Math.min(20, Math.max(0, Math.round((row.seconds / 15) * 20)));
 }

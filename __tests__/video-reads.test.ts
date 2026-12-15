@@ -142,6 +142,44 @@ describe('answers of the read routes', () => {
     expect(plain.transcription).toBe(LONG);
   });
 
+  it('sends every field of the analysis, with its version', async () => {
+    const summary = { thesis: 'Tese', text: 'A\n\nB', metrics: [], topics: ['T'] };
+    const insights = {
+      chips: [],
+      sections: [
+        {
+          title: 'Parte',
+          icon: '',
+          startSeconds: 0,
+          items: [
+            { text: 'Explica', label: 'Ideia', evidence: 'foi dito', startSeconds: 9 },
+          ],
+        },
+      ],
+    };
+    const mindMap = {
+      root: 'Tese',
+      branches: [
+        { label: 'Parte', startSeconds: 0, children: [{ label: 'Ideia', startSeconds: 9 }] },
+      ],
+    };
+    const dashboard = {
+      summary,
+      insights,
+      mindMap,
+      transcript: [],
+      meta: { promptVersion: 2, model: 'secret-model' },
+    };
+    mocked(VideoRepository.findOne).mockResolvedValue(row({ dashboard }));
+    const res = await app.inject({ url: '/video/1', headers });
+    expect(res.json()).toMatchObject({ summary, insights, mindMap, analysisVersion: 2 });
+    expect(res.body).not.toContain('secret-model');
+
+    mocked(VideoRepository.findOne).mockResolvedValue(row());
+    const old = (await app.inject({ url: '/video/1', headers })).json();
+    expect(old).not.toHaveProperty('analysisVersion');
+  });
+
   it('keeps another user out', async () => {
     mocked(VideoRepository.findOne).mockResolvedValue(row({ userId: 8 }));
     for (const url of ['/video/1', '/video/1/status']) {
@@ -215,7 +253,7 @@ describe('getProgress', () => {
       covered(seconds);
       seen.push((await at(state)).progress);
     }
-    expect(seen).toEqual([3, 8, 39, 70, 70, 72, 75, 82, 95, 95, 100]);
+    expect(seen).toEqual([3, 8, 39, 70, 70, 72, 75, 88, 95, 95, 100]);
     expect([...seen].sort((a, b) => a - b)).toEqual(seen);
   });
 

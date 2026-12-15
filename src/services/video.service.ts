@@ -13,11 +13,6 @@ export {
   getFailedVideos,
 } from './video-pipeline.service';
 
-export {
-  formatRawTranscription,
-  generateAIInsights,
-} from './video-ai.service';
-
 export { createVideoWithCredits } from './submission.service';
 export { getProgress, getVideoState } from './video-read.service';
 

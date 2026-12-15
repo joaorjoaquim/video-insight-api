@@ -30,6 +30,7 @@ const REFUSAL_STATUS = {
 interface CreateVideoRequest {
   Body: {
     videoUrl: string;
+    language?: 'pt-BR' | 'en';
   };
 }
 
@@ -112,14 +113,18 @@ export async function createVideoHandler(
   reply: FastifyReply
 ) {
   try {
-    const { videoUrl } = request.body;
+    const { videoUrl, language } = request.body;
     const userId = (request.user as any)?.userId;
 
     if (!userId) {
       return reply.status(401).send({ message: 'Authentication required' });
     }
 
-    const result = await createVideoWithCredits(videoUrl, userId);
+    const result = await createVideoWithCredits(
+      videoUrl,
+      userId,
+      language
+    );
 
     if (result.ok === false) {
       return reply
@@ -187,6 +192,7 @@ export async function getVideoHandler(
         transcript: video.dashboard.transcript,
         mindMap: video.dashboard.mindMap,
         meta: video.dashboard.meta,
+        analysisVersion: video.dashboard.meta?.promptVersion,
       };
     }
     // The same speech twice doubles the answer; the plain text is only for videos without timed lines.

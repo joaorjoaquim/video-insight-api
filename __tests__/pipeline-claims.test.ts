@@ -1,10 +1,8 @@
 import './helpers/safe-env';
 
-const createCompletion = jest.fn();
-jest.mock('openai', () => ({
-  OpenAI: jest.fn(() => ({
-    chat: { completions: { create: createCompletion } },
-  })),
+jest.mock('../src/services/analysis/analyze', () => ({
+  ...jest.requireActual('../src/services/analysis/analyze'),
+  analyzeTranscript: jest.fn(),
 }));
 jest.mock('../src/lib/log-video-event', () => ({
   logVideoEvent: jest.fn(async () => {}),
@@ -50,6 +48,7 @@ jest.mock('../src/services/transcript-providers', () => ({
   geminiTranscript: jest.fn(),
   mapVdcStatusToTranscript: jest.fn(),
   pollSupadataJob: jest.fn(),
+  reserveAnalysis: jest.fn(),
   reserveDailyMinutes: jest.fn(),
   supadataCaptions: jest.fn(),
   vdcCheckTranscriptionStatusOnce: jest.fn(),
@@ -72,7 +71,7 @@ import {
   startAnalysis,
   startVideoDownload,
 } from '../src/services/video-pipeline.service';
-import { processAllChunksWithRetry } from '../src/services/video-ai.service';
+import { analyzeTranscript } from '../src/services/analysis/analyze';
 import { checkVideoStatusHandler } from '../src/controllers/video.controller';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
@@ -128,17 +127,19 @@ function ledger(affected: number, { refundFails = false } = {}) {
 const failureCode = (state: ReturnType<typeof ledger>) =>
   state.update.set.mock.calls.map(([values]) => values.failureCode);
 
-/** The lookup of a lecture that is already processed; returns the conditions it was asked with. */
-function finishedVideo(source: unknown) {
+/** The lookups of a video somebody already had processed: the finished one, then any with a transcript. */
+function processedVideo(finished: unknown, transcribed: unknown = null) {
   const query: Record<string, jest.Mock> = {};
   for (const step of ['where', 'andWhere', 'orderBy']) {
     query[step] = jest.fn(() => query);
   }
-  query.getOne = jest.fn(async () => source);
+  query.getOne = jest
+    .fn()
+    .mockResolvedValueOnce(finished)
+    .mockResolvedValueOnce(transcribed);
   mocked(VideoRepository.createQueryBuilder).mockReturnValue(query);
   return query;
 }
-const noFinishedVideo = () => finishedVideo(null);
 
 const transcript = {
   text: 'Olá',
@@ -153,13 +154,20 @@ beforeEach(() => {
   mocked(VideoRepository.findOne).mockImplementation(async () => video());
   mocked(claims.claimForTranscription).mockResolvedValue(true);
   mocked(claims.claimForAnalysis).mockResolvedValue(false);
-  noFinishedVideo();
+  processedVideo(null);
   mocked(claims.completeVideo).mockResolvedValue(true);
   mocked(claims.saveTranscript).mockResolvedValue(true);
   mocked(claims.claimStale).mockResolvedValue(false);
   mocked(providers.youtubeOEmbed).mockResolvedValue({ status: 200, title: 'Aula' });
   mocked(providers.estimateDuration).mockResolvedValue({ ok: true, seconds: 600 });
   mocked(providers.reserveDailyMinutes).mockResolvedValue('ok');
+  mocked(providers.reserveAnalysis).mockResolvedValue('ok');
+  mocked(analyzeTranscript).mockResolvedValue({
+    dashboard: { summary: { text: 'Resumo' } },
+    tokensUsed: 900,
+    model: 'gemini-3.5-flash-lite',
+    complete: true,
+  });
   mocked(providers.geminiTranscript).mockResolvedValue({ segments: [], missing: [] });
   mocked(providers.assembleTranscript).mockReturnValue(transcript);
   mocked(providers.supadataCaptions).mockResolvedValue(null);
@@ -181,7 +189,6 @@ describe('step A', () => {
       1,
       expect.objectContaining({ provider: 'gemini', duration: 600 })
     );
-    expect(createCompletion).not.toHaveBeenCalled();
     expect(providers.supadataCaptions).not.toHaveBeenCalled();
   });
 
@@ -202,7 +209,7 @@ describe('step A', () => {
   });
 
   it('reuses a lecture that is already processed', async () => {
-    const query = finishedVideo({
+    const query = processedVideo({
       transcription: 'Olá',
       duration: 600,
       tokensUsed: 900,
@@ -213,6 +220,9 @@ describe('step A', () => {
         meta: { correlationId: 'vid_other', insightsStatus: 'complete' },
       },
     });
+    mocked(VideoRepository.findOne).mockImplementation(async () =>
+      video({ dashboard: { meta: { language: 'en' } } })
+    );
     mocked(CreditTransactionRepository.findOne).mockResolvedValue({
       id: 9,
       amount: -5,
@@ -222,6 +232,15 @@ describe('step A', () => {
     const conditions = query.andWhere.mock.calls.map(([sql]) => sql).join(' ');
     expect(conditions).toContain(`'insightsStatus' = 'complete'`);
     expect(conditions).toContain(`'transcript' @>`);
+    expect(conditions).toContain(`processingProvider = 'gemini'`);
+    expect(query.andWhere).toHaveBeenCalledWith(
+      expect.stringContaining(`'language' = :language`),
+      { language: 'en' }
+    );
+    expect(query.andWhere).toHaveBeenCalledWith(
+      expect.stringContaining(`'promptVersion')::int >=`),
+      { version: 2 }
+    );
     expect(claims.completeVideo).toHaveBeenCalledWith(
       1,
       expect.objectContaining({
@@ -241,8 +260,28 @@ describe('step A', () => {
     expect(providers.reserveDailyMinutes).not.toHaveBeenCalled();
   });
 
+  it('reuses only the transcript when the analysis is old or in another language', async () => {
+    processedVideo(null, {
+      id: 5,
+      transcription: 'Olá',
+      duration: 600,
+      processingProvider: 'gemini',
+      dashboard: { transcript: transcript.segments },
+    });
+    await startVideoDownload(1);
+    expect(claims.saveTranscript).toHaveBeenCalledWith(1, {
+      ...transcript,
+      language: 'pt-BR',
+    });
+    expect(claims.claimForAnalysis).toHaveBeenCalledWith(1);
+    expect(claims.completeVideo).not.toHaveBeenCalled();
+    expect(providers.estimateDuration).not.toHaveBeenCalled();
+    expect(providers.reserveDailyMinutes).not.toHaveBeenCalled();
+    expect(providers.geminiTranscript).not.toHaveBeenCalled();
+  });
+
   it('does not reuse a video YouTube no longer shows', async () => {
-    const query = finishedVideo({ dashboard: { meta: {} } });
+    const query = processedVideo({ dashboard: { meta: {} } });
     mocked(providers.youtubeOEmbed).mockResolvedValue({ status: 401 });
     await startVideoDownload(1);
     expect(query.getOne).not.toHaveBeenCalled();
@@ -421,45 +460,108 @@ describe('step B and the reaper', () => {
     dashboard: { transcript: transcript.segments },
   };
 
+  const analyzing = () => {
+    mocked(claims.claimForAnalysis).mockResolvedValue(true);
+    mocked(VideoRepository.findOne).mockImplementation(async () =>
+      video({
+        ...saved,
+        dashboard: { ...saved.dashboard, meta: { language: 'en' } },
+        title: 'Aula',
+        duration: 600,
+      })
+    );
+  };
+
   it('does nothing when another request owns the analysis', async () => {
-    mocked(claims.claimForAnalysis).mockResolvedValue(false);
     await startAnalysis(1);
-    expect(createCompletion).not.toHaveBeenCalled();
+    expect(providers.reserveAnalysis).not.toHaveBeenCalled();
+    expect(analyzeTranscript).not.toHaveBeenCalled();
     expect(claims.completeVideo).not.toHaveBeenCalled();
   });
 
-  it('never changes the ledger amount', async () => {
-    mocked(VideoRepository.findOne).mockImplementation(async () => video(saved));
+  it('completes with the analysis, its version and language, and never changes the ledger amount', async () => {
+    analyzing();
     mocked(CreditTransactionRepository.findOne).mockResolvedValue({
       id: 9,
       amount: -5,
     });
-    createCompletion.mockRejectedValue(new Error('no key'));
-    mocked(claims.claimStale).mockResolvedValue(true);
+    await startAnalysis(1);
 
-    expect(await reapVideo(1)).toBe(true);
-
+    expect(analyzeTranscript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        segments: transcript.segments,
+        title: 'Aula',
+        language: 'en',
+        duration: 600,
+      })
+    );
     expect(claims.completeVideo).toHaveBeenCalledWith(
       1,
       expect.objectContaining({
         creditsCost: 5,
-        dashboard: expect.objectContaining({
+        tokensUsed: 900,
+        dashboard: {
+          summary: { text: 'Resumo' },
           transcript: transcript.segments,
-          meta: expect.objectContaining({ insightsStatus: 'degraded' }),
-        }),
+          meta: {
+            correlationId: 'vid_test',
+            insightsStatus: 'complete',
+            promptVersion: 2,
+            language: 'en',
+            model: 'gemini-3.5-flash-lite',
+            transcriptProvider: 'gemini',
+          },
+        },
       })
     );
-    expect(createCompletion).not.toHaveBeenCalled();
     const [, values] = mocked(CreditTransactionRepository.update).mock.calls[0];
     expect(values).not.toHaveProperty('amount');
   });
 
   it('leaves the ledger alone when the video was finished by someone else', async () => {
+    analyzing();
+    mocked(claims.completeVideo).mockResolvedValue(false);
+    await startAnalysis(1);
+    expect(CreditTransactionRepository.update).not.toHaveBeenCalled();
+  });
+
+  it('marks an analysis with a part missing, so nobody else gets it', async () => {
+    analyzing();
+    mocked(analyzeTranscript).mockResolvedValue({
+      dashboard: {},
+      tokensUsed: 1,
+      model: 'm',
+      complete: false,
+    });
+    await startAnalysis(1);
+    const [, values] = mocked(claims.completeVideo).mock.calls[0];
+    expect(values.dashboard.meta.insightsStatus).toBe('partial');
+  });
+
+  it.each([
+    ['the analysis fails', () => mocked(analyzeTranscript).mockRejectedValue(new Error('down')), 'ANALYSIS_FAILED', 1],
+    ['the reservation cannot be stored', () => mocked(providers.reserveAnalysis).mockRejectedValue(new Error('db')), 'ANALYSIS_FAILED', 0],
+    ["the day's analyses are used up", () => mocked(providers.reserveAnalysis).mockResolvedValue('user'), 'DAILY_CAP_REACHED', 0],
+  ])('gives the credits back once when %s', async (_, arrange, code, asked) => {
+    analyzing();
+    arrange();
+    const state = ledger(1);
+    await startAnalysis(1);
+    expect(failureCode(state)).toEqual([code]);
+    expect(state.increment).toHaveBeenCalledTimes(1);
+    expect(analyzeTranscript).toHaveBeenCalledTimes(asked);
+    expect(claims.completeVideo).not.toHaveBeenCalled();
+    // The states this happens in are the ones `onlyIfWaiting` leaves out.
+    expect(state.update.andWhere).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the credits back for an analysis that was abandoned', async () => {
     mocked(VideoRepository.findOne).mockImplementation(async () => video(saved));
     mocked(claims.claimStale).mockResolvedValue(true);
-    mocked(claims.completeVideo).mockResolvedValue(false);
-    await reapVideo(1);
-    expect(CreditTransactionRepository.update).not.toHaveBeenCalled();
+    const state = ledger(1);
+    expect(await reapVideo(1)).toBe(true);
+    expect(failureCode(state)).toEqual(['ANALYSIS_FAILED']);
+    expect(analyzeTranscript).not.toHaveBeenCalled();
   });
 
   it('fails an abandoned video that has no transcript', async () => {
@@ -510,54 +612,5 @@ describe('queued jobs', () => {
         message: 'Video status: transcribing',
       })
     );
-  });
-});
-
-describe('processAllChunksWithRetry', () => {
-  const prompts = { system: '', user: (chunk: string) => chunk };
-  const reply = (content: unknown) => ({
-    usage: { total_tokens: 10 },
-    choices: [{ message: { content: JSON.stringify(content) } }],
-  });
-  const chunks = ['a', 'b', 'c', 'd', 'e', 'f'];
-  const asked = (body: { messages: Array<{ content: string }> }) =>
-    body.messages[1].content;
-
-  it('keeps the order with at most 4 requests at once', async () => {
-    let active = 0;
-    let peak = 0;
-    createCompletion.mockImplementation(async (body) => {
-      peak = Math.max(peak, ++active);
-      const chunk = asked(body);
-      await new Promise((r) => setTimeout(r, chunk === 'a' ? 20 : 2));
-      active--;
-      return reply({ chunk });
-    });
-    const { results, totalTokensUsed } = await processAllChunksWithRetry(
-      chunks,
-      'test',
-      prompts
-    );
-    expect(results.map((r) => r.chunk)).toEqual(chunks);
-    expect(totalTokensUsed).toBe(60);
-    expect(peak).toBe(4);
-  });
-
-  it('does not duplicate chunks when a second attempt runs', async () => {
-    let failures = 3;
-    createCompletion.mockImplementation(async (body) => {
-      const chunk = asked(body);
-      if (chunk.startsWith('f') && failures-- > 0) throw new Error('busy');
-      return reply({ chunk });
-    });
-    const { results } = await processAllChunksWithRetry(chunks, 'test', prompts);
-    expect(results).toHaveLength(chunks.length);
-  }, 20_000);
-
-  it('throws once the deadline has passed', async () => {
-    await expect(
-      processAllChunksWithRetry(chunks, 'test', prompts, Date.now() - 1)
-    ).rejects.toThrow('deadline');
-    expect(createCompletion).not.toHaveBeenCalled();
   });
 });

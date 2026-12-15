@@ -6,6 +6,11 @@ export const CreateVideoBodySchema = Type.Object({
     example: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
     format: 'uri',
   }),
+  language: Type.Optional(
+    Type.Union([Type.Literal('pt-BR'), Type.Literal('en')], {
+      description: 'Language of the analysis. Default: pt-BR',
+    })
+  ),
 }, { additionalProperties: false });
 
 export const GetVideoParamsSchema = Type.Object({
@@ -148,9 +153,14 @@ export const VideoDetailResponseSchema = Type.Object({
     format: 'date-time',
     example: '2024-01-01T00:00:00.000Z',
   }),
+  // Absent on analyses older than version 2, whose points have no evidence.
+  analysisVersion: Type.Optional(Type.Integer({ example: 2 })),
   // Dashboard fields (only when status is 'completed')
   summary: Type.Optional(
     Type.Object({
+      thesis: Type.Optional(
+        Type.String({ example: 'A promise of loyalty, kept simple.' })
+      ),
       text: Type.String({
         example: 'A music video featuring Rick Astley performing his hit song.',
       }),
@@ -182,12 +192,18 @@ export const VideoDetailResponseSchema = Type.Object({
       sections: Type.Array(
         Type.Object({
           title: Type.String({ example: 'Key Insights' }),
-          icon: Type.String({ example: '💡' }),
+          icon: Type.String({ example: '' }),
+          startSeconds: Type.Optional(Type.Integer({ example: 125 })),
           items: Type.Array(
             Type.Object({
               text: Type.String({
                 example: 'Leadership is not just about scoring...',
               }),
+              label: Type.Optional(Type.String({ example: 'Leadership' })),
+              evidence: Type.Optional(
+                Type.String({ example: 'leading is not about scoring' })
+              ),
+              startSeconds: Type.Optional(Type.Integer({ example: 131 })),
               confidence: Type.Optional(Type.Number({ example: 95 })),
               key: Type.Optional(Type.Boolean({ example: true })),
               quote: Type.Optional(Type.Boolean({ example: false })),
@@ -203,9 +219,11 @@ export const VideoDetailResponseSchema = Type.Object({
       branches: Type.Array(
         Type.Object({
           label: Type.String({ example: 'Leadership' }),
+          startSeconds: Type.Optional(Type.Integer({ example: 125 })),
           children: Type.Array(
             Type.Object({
               label: Type.String({ example: 'Teamwork' }),
+              startSeconds: Type.Optional(Type.Integer({ example: 131 })),
             })
           ),
         })

@@ -38,7 +38,8 @@ const refuse = (code: RefusalCode, message: string): SubmissionResult => ({
  */
 export async function createVideoWithCredits(
   videoUrl: string,
-  userId: number
+  userId: number,
+  language: 'pt-BR' | 'en' = 'pt-BR'
 ): Promise<SubmissionResult> {
   const youtubeId = extractYouTubeId(videoUrl);
   if (!youtubeId && !vdcEnabled()) {
@@ -90,6 +91,7 @@ export async function createVideoWithCredits(
           videoUrl,
           userId,
           videoId: youtubeId,
+          dashboard: { meta: { language } },
           status: 'pending',
           correlationId: generateCorrelationId(),
           creditsCost: VIDEO_PRICE,

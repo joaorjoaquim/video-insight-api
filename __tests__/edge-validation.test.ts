@@ -100,6 +100,19 @@ describe('what the web sends is still accepted', () => {
     }
   });
 
+  it('POST /video takes pt-BR and en as the language, and nothing else', async () => {
+    const submit = (language: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/video',
+        payload: { videoUrl: 'https://youtu.be/jNQXAC9IVRw', language },
+      });
+    expect((await submit('pt-BR')).statusCode).toBe(401);
+    expect((await submit('en')).statusCode).toBe(401);
+    expect((await submit('pt-br')).statusCode).toBe(400);
+    expect((await submit('fr')).statusCode).toBe(400);
+  });
+
   it('query strings stay open', async () => {
     expect((await app.inject({ method: 'GET', url: '/video?limit=5&zzz=1' })).statusCode).toBe(401);
   });
