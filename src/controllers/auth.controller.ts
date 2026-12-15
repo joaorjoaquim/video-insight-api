@@ -160,14 +160,9 @@ export async function oauthCallbackController(
     return oauthFailed(reply, 'email_unverified');
   }
 
-  const accessToken = await reply.jwtSign(
-    { userId: user.id, email: user.email },
-    { expiresIn: '15m' }
-  );
   setRefreshCookie(reply, await issueRefreshToken(user.id));
   request.log.info({ userId: user.id, provider }, 'oauth_callback_success');
 
-  return reply.redirect(
-    `${CALLBACK_PAGE()}?access_token=${accessToken}&provider=${provider}`
-  );
+  // Nothing in the address: the page asks who this is with the cookie above.
+  return reply.redirect(CALLBACK_PAGE());
 }

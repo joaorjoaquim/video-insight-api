@@ -92,7 +92,7 @@ src/
 | POST | `/auth/signup` | — | Register email/password → `{ user, token }`. Accepts optional `referralCode`. |
 | POST | `/auth/login` | — | Login → `{ user, token }` |
 | GET | `/auth/oauth/:provider` | — | Redirect to OAuth (`google` \| `discord` \| `github`) |
-| GET | `/auth/callback/:provider` | — | OAuth callback, redirects to `/auth/callback` on the web with the token or `?error=oauth_failed` \| `email_unverified` |
+| GET | `/auth/callback/:provider` | — | OAuth callback, redirects to `/auth/callback` on the web, with nothing (the session is in the cookie) or `?error=oauth_failed` \| `email_unverified` |
 | GET | `/user/profile` | JWT | Current user data |
 | GET | `/user/:id` | — | Get user by ID |
 | GET | `/user/referral` | JWT | Referral code + URL + stats; auto-generates code if missing |

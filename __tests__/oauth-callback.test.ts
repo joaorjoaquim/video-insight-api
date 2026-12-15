@@ -125,7 +125,7 @@ describe('coming back', () => {
     answers(GOOGLE);
     const res = await comeBack('google', { code: 'c', state }, cookie?.value);
 
-    expect(res.headers.location).toMatch(`${CALLBACK}?access_token=`);
+    expect(res.headers.location).toBe(CALLBACK);
     expect(sessionCookie(res)).toBeDefined();
     const sent = new URLSearchParams(String(request.mock.calls[0][1]?.body));
     const { createHash } = jest.requireActual('crypto');
@@ -172,7 +172,7 @@ describe('coming back', () => {
 
     answers(GOOGLE);
     const res = await comeBack('google', { code: 'c', state: newer.state }, newer.cookie!.value);
-    expect(res.headers.location).toMatch(`${CALLBACK}?access_token=`);
+    expect(res.headers.location).toBe(CALLBACK);
     expect(res.headers['cache-control']).toBe('no-store');
   });
 
@@ -233,7 +233,7 @@ describe('whose account it is', () => {
       await signIn('discord', { ...discord, verified: false }),
       await signIn('github', github, []),
     ]) {
-      expect(res.headers.location).toMatch(`${CALLBACK}?access_token=`);
+      expect(res.headers.location).toBe(CALLBACK);
     }
   });
 
