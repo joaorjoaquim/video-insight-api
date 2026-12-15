@@ -9,7 +9,6 @@ import {
   createPromoCodeHandler,
   listPromoCodesHandler,
 } from '../controllers/promo.controller';
-import { claimGitHubCreditsHandler } from '../controllers/github-claim.controller';
 import {
   GetCreditsResponseSchema,
   AdminCreditRequestSchema,
@@ -69,32 +68,24 @@ export async function creditRoutes(fastify: FastifyInstance) {
     redeemPromoCodeHandler
   );
 
-  // Claim GitHub star/fork credits
+  // GitHub's policies forbid rewarding stars and forks. The answer is for pages of the old web still open.
   fastify.post(
     '/claim/github',
     {
       schema: {
-        body: Type.Object({
-          action: Type.Union([Type.Literal('star'), Type.Literal('fork')]),
-          repo: Type.Optional(Type.Union([Type.Literal('web'), Type.Literal('api')])),
-        }, { additionalProperties: false }),
         response: {
-          200: Type.Object({
-            credits: Type.Number(),
-            coinsAdded: Type.Number(),
+          410: Type.Object({
             message: Type.String(),
+            code: Type.Literal('GONE'),
           }),
-          400: ErrorResponseSchema,
-          404: ErrorResponseSchema,
-          409: ErrorResponseSchema,
-          429: ErrorResponseSchema,
-          500: ErrorResponseSchema,
-          502: ErrorResponseSchema,
         },
       },
-      preHandler: [fastify.authenticate],
     },
-    claimGitHubCreditsHandler
+    async (_request, reply) =>
+      reply.status(410).send({
+        message: 'GitHub stars and forks no longer earn credits',
+        code: 'GONE',
+      })
   );
 
   // Admin routes — strict rate limit: 10 req per 15 min per IP

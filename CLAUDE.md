@@ -59,13 +59,11 @@ src/
 │   ├── video-pipeline.service.ts         # Step A (transcript), step B (analysis), job polling, reaper, referral trigger
 │   ├── transcript-providers/             # gemini, supadata, videodowncut (flag), daily cap, YouTube URL parsing
 │   ├── analysis/                         # Transcript → summary, parts and points with evidence (prompts, models, quotes)
-│   ├── github.service.ts                 # GitHub API: verify star/fork, pagination, reward amounts
 │   ├── promo.service.ts                  # Promo code redemption (DB transaction), admin create/list
 │   └── cron.service.ts                   # runExpirePromoCodes, runWeeklyCreditRestore
 ├── controllers/                          # Request handlers
 │   ├── auth.controller.ts
 │   ├── credit.controller.ts
-│   ├── github-claim.controller.ts        # POST /credits/claim/github
 │   ├── promo.controller.ts               # POST /credits/redeem + admin promo routes
 │   ├── referral.controller.ts            # GET /user/referral
 │   └── cron.controller.ts               # GET /internal/cron/*
@@ -73,7 +71,7 @@ src/
 │   ├── index.ts                          # Route aggregator
 │   ├── auth.routes.ts
 │   ├── user.routes.ts                    # + GET /referral
-│   ├── credit.routes.ts                  # + /redeem, /claim/github, /admin/promo, /admin/promos
+│   ├── credit.routes.ts                  # + /redeem, /admin/promo, /admin/promos
 │   ├── video.routes.ts
 │   └── cron.routes.ts                    # /internal/cron/expire-promos, /restore-credits
 ├── schemas/                              # TypeBox request/response validation
@@ -104,7 +102,7 @@ src/
 | GET | `/video/:id/status` | JWT | Status, `step` and `progress` (under 1 kB) |
 | GET | `/credits` | JWT | Balance + transaction history (limit, offset) |
 | POST | `/credits/redeem` | JWT | Redeem a promo code once per user |
-| POST | `/credits/claim/github` | JWT | Claim credits for starring/forking a repo (once per action per repo) |
+| POST | `/credits/claim/github` | no | 410: stars and forks earn nothing (D-010, GitHub policies) |
 | POST | `/credits/admin/grant` | X-Admin-Hash | Grant credits to user |
 | POST | `/credits/admin/deduct` | X-Admin-Hash | Deduct credits from user |
 | POST | `/credits/admin/promo` | X-Admin-Hash | Create promo code |
@@ -156,7 +154,6 @@ Rules that keep it correct:
 - Default credits on signup: 100
 - Weekly restore floor: `WEEKLY_CREDIT_FLOOR` env var (default 100) — users below floor get topped up, users above are untouched
 - Credit cost: 5 per video, debited at submission, refunded on failure
-- GitHub star reward: 5 credits per repo | fork reward: 10 credits per repo (4 claims max per user)
 - Referral signup bonus: 10 credits for new user | referrer earns 5 credits after referee's first completed video
 - `CreditTransaction.type`: `PURCHASE | SPEND | REFUND | ADMIN_GRANT | ADMIN_DEDUCT | REFERRAL_REWARD`
 - `CreditTransaction.status`: `PENDING | COMPLETED | FAILED | CANCELLED`
@@ -166,7 +163,7 @@ Rules that keep it correct:
 ## User Entity — Growth Fields
 
 ```typescript
-// GitHub integration
+// GitHub integration (the Claimed flags are from before D-010 and unused)
 githubUsername: string | null
 githubId: string | null
 githubStarClaimedWeb: boolean    // star on video-insight-web
@@ -180,20 +177,6 @@ referredByCode: string | null    // referral code used at signup
 referralRewardGranted: boolean   // true once referrer was credited (idempotency guard)
 referralCreditsEarned: number    // running total of credits earned from referrals
 ```
-
----
-
-## GitHub Claiming
-
-`POST /credits/claim/github` body:
-```json
-{ "action": "star" | "fork", "repo": "web" | "api" }
-```
-
-`repo` defaults to `"web"` if omitted (frontend currently only targets the web repo).
-`githubUsername` is resolved from `user.githubUsername` (set via GitHub OAuth link flow). Claim is rejected with 400 if the account is not linked.
-
-Rate-limited 1 req/min per user (Redis). Checks GitHub API with `GITHUB_API_TOKEN` to avoid rate limits. Paginates stargazers/forks 100/page.
 
 ---
 
@@ -229,10 +212,6 @@ See `.env.example` for required environment variables. New vars added for growth
 ```env
 GITHUB_CLIENT_ID=
 GITHUB_CLIENT_SECRET=
-GITHUB_API_TOKEN=
-GITHUB_REPO_OWNER=joaorjoaquim
-GITHUB_REPO_NAME_WEB=video-insight-web
-GITHUB_REPO_NAME_API=video-insight-api
 CRON_SECRET=
 WEEKLY_CREDIT_FLOOR=100
 ```
@@ -253,11 +232,6 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 **Issue:** `const estimatedCredits = 5` — all videos cost 5 credits regardless of duration. CLAUDE.md documents 5 (short) / 8 (medium) / 12–15 (long). Long videos are underpriced; short videos may be overpriced.  
 **Fix:** Added `estimateCreditsFromDuration()` helper function that computes credits dynamically: <10 min = 5, 10–30 min = 8, >30 min = 12. Duration is unavailable at submission time, so every video costs 5 until the price is defined by minutes. The later "recalculation" only rewrote the ledger, never the balance, and was removed.
 
-### ✅ Fixed: GitHub claim allows arbitrary username override
-**File:** `src/controllers/github-claim.controller.ts`  
-**Issue:** The `githubUsername` field in the request body could be any string — it was not validated against `user.githubUsername` (set during GitHub OAuth). A user who authenticated via GitHub could supply a different username and claim credits for another account's star/fork.  
-**Fix:** Removed `githubUsername` from the request body validation. Now uses only `user.githubUsername` (from OAuth); if not linked, returns a clear error directing users to link their account first.
-
 ### ✅ Fixed: Referral transactions use `ADMIN_GRANT` type
 **File:** `src/services/video-pipeline.service.ts` lines ~513–545  
 **Issue:** Referral rewards are credited via `grantCreditsInternal()` with `type: ADMIN_GRANT`, making them indistinguishable from admin manual grants in the transaction ledger.  
@@ -277,11 +251,6 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 **File:** `src/schemas/auth.schema.ts`  
 **Issue:** `referralCode` in `SignupBodySchema` had `minLength: 8, maxLength: 8`. AJV validates schemas before the controller runs, so any `?ref=` param that wasn't exactly 8 characters (e.g. numeric user IDs like `19`, or longer codes) caused a 400 schema validation error before the graceful controller fallback could execute.  
 **Fix:** Removed `minLength: 8` constraint; kept only `maxLength: 64`. Invalid codes now reach the controller, which handles them gracefully.
-
-### ✅ Fixed: Dead `githubUsername` field in GitHub claim request body schema
-**File:** `src/routes/credit.routes.ts`  
-**Issue:** `POST /credits/claim/github` TypeBox schema included `githubUsername: Type.Optional(Type.String(...))` but the controller never reads it from the request body (it uses `user.githubUsername` from the JWT session exclusively, per the security fix in Task 7). The extra field created a misleading API contract implying username overrides were accepted.  
-**Fix:** Removed the dead `githubUsername` field from the route schema. Request body now only contains `action` and optional `repo`.
 
 ### ✅ Fixed: GitHub fields stripped from profile response by fast-json-stringify
 **Files:** `src/schemas/user.schema.ts`, `src/schemas/auth.schema.ts`  

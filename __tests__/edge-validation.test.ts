@@ -23,7 +23,6 @@ const VALID_BODIES: Record<string, Record<string, unknown>> = {
   'POST /auth/login': { email: 'a@example.com', password: 'abcdef1' },
   'POST /video': { videoUrl: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' },
   'POST /credits/redeem': { code: 'WELCOME' },
-  'POST /credits/claim/github': { action: 'star' },
   'POST /credits/admin/grant': { userId: 1, amount: 5, description: 'abc' },
   'POST /credits/admin/deduct': { userId: 1, amount: 5, description: 'abc' },
   'POST /credits/admin/promo': { code: 'X', credits: 5 },
@@ -93,7 +92,6 @@ describe('what the web sends is still accepted', () => {
 
     for (const [url, payload] of [
       ['/credits/redeem', { code: 'WELCOME' }],
-      ['/credits/claim/github', { action: 'star', repo: 'web' }],
       ['/video', { videoUrl: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' }],
     ] as const) {
       expect((await app.inject({ method: 'POST', url, payload })).statusCode).toBe(401);
@@ -111,6 +109,25 @@ describe('what the web sends is still accepted', () => {
     expect((await submit('en')).statusCode).toBe(401);
     expect((await submit('pt-br')).statusCode).toBe(400);
     expect((await submit('fr')).statusCode).toBe(400);
+  });
+
+  it('GitHub stars and forks earn nothing any more, for anybody', async () => {
+    const token = app.jwt.sign({ userId: 1, email: 'a@example.com' });
+    const request = jest.spyOn(global, 'fetch');
+    for (const extra of [
+      {},
+      { payload: { action: 'star', repo: 'web' } },
+      { payload: { action: 'star' }, headers: { authorization: `Bearer ${token}` } },
+    ]) {
+      const res = await app.inject({ method: 'POST', url: '/credits/claim/github', ...extra });
+      expect(res.statusCode).toBe(410);
+      expect(res.json()).toEqual({
+        message: 'GitHub stars and forks no longer earn credits',
+        code: 'GONE',
+      });
+    }
+    expect(request).not.toHaveBeenCalled();
+    request.mockRestore();
   });
 
   it('query strings stay open', async () => {
