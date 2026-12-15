@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { DataSource, DataSourceOptions } from 'typeorm';
+import { entities } from '../entities';
 import logger from './logger';
 
 const isTestEnv =
@@ -8,7 +9,7 @@ const isTestEnv =
 const MAX_RETRIES = 3;
 const baseConfig: Partial<DataSourceOptions> = {
   type: 'postgres',
-  entities: [__dirname + '/../entities/*.{js,ts}'],
+  entities,
   migrations: [__dirname + '/../migrations/*.{js,ts}'],
   synchronize: true,
   ssl: {
