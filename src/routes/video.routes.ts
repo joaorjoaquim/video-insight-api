@@ -9,6 +9,15 @@ import {
   getVideoTraceHandler,
 } from '../controllers/video.controller';
 import {
+  closeShareHandler,
+  openShareHandler,
+} from '../controllers/share.controller';
+import {
+  CloseShareResponseSchema,
+  ShareRefusalSchema,
+  ShareResponseSchema,
+} from '../schemas/share.schema';
+import {
   CreateVideoBodySchema,
   GetVideoParamsSchema,
   ProcessVideoParamsSchema,
@@ -181,5 +190,35 @@ export async function videoRoutes(fastify: FastifyInstance) {
       },
     },
     checkVideoStatusHandler
+  );
+
+  fastify.post(
+    '/:id/share',
+    {
+      schema: {
+        params: GetVideoParamsSchema,
+        response: {
+          200: ShareResponseSchema,
+          201: ShareResponseSchema,
+          '4xx': ShareRefusalSchema,
+          503: ShareRefusalSchema,
+        },
+      },
+    },
+    openShareHandler
+  );
+
+  fastify.delete(
+    '/:id/share',
+    {
+      schema: {
+        params: GetVideoParamsSchema,
+        response: {
+          200: CloseShareResponseSchema,
+          '4xx': ShareRefusalSchema,
+        },
+      },
+    },
+    closeShareHandler
   );
 }

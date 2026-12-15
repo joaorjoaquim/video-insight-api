@@ -4,6 +4,7 @@ import { UserEntity } from '../entities/User';
 import { grantCreditsInternal } from './credit.service';
 import { deleteExpiredSessions } from './auth.service';
 import { expirePromoCodes } from './promo.service';
+import { deleteOldReports } from './share.service';
 import logger from '../config/logger';
 
 export const WEEKLY_CREDIT_FLOOR = parseInt(process.env.WEEKLY_CREDIT_FLOOR || '100', 10);
@@ -11,21 +12,25 @@ export const WEEKLY_CREDIT_FLOOR = parseInt(process.env.WEEKLY_CREDIT_FLOOR || '
 /** The daily clean-up. One part failing does not stop the other. */
 export async function runExpirePromoCodes(): Promise<{ expired: number }> {
   logger.info('cron_expire_promo_codes_start');
-  const [promos, sessions] = await Promise.allSettled([
-    expirePromoCodes(),
+  let expired = 0;
+  const parts = await Promise.allSettled([
+    expirePromoCodes().then((count) => {
+      expired = count;
+    }),
     deleteExpiredSessions(),
+    deleteOldReports(),
   ]);
 
-  for (const part of [promos, sessions]) {
-    if (part.status === 'rejected') {
-      logger.error({ err: part.reason }, 'cron_expire_promo_codes_error');
-    }
+  const failures = parts.flatMap((part) =>
+    part.status === 'rejected' ? [part.reason] : []
+  );
+  for (const err of failures) {
+    logger.error({ err }, 'cron_expire_promo_codes_error');
   }
-  if (promos.status === 'rejected') throw promos.reason;
-  if (sessions.status === 'rejected') throw sessions.reason;
+  if (failures.length) throw failures[0];
 
-  logger.info({ expired: promos.value }, 'cron_expire_promo_codes_done');
-  return { expired: promos.value };
+  logger.info({ expired }, 'cron_expire_promo_codes_done');
+  return { expired };
 }
 
 export async function runWeeklyCreditRestore(): Promise<{ usersRestored: number; creditsGranted: number }> {

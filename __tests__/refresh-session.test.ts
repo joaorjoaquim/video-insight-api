@@ -15,6 +15,9 @@ jest.mock('../src/services/auth.service', () => ({
   revokeRefreshToken: jest.fn(),
   deleteExpiredSessions: jest.fn(),
 }));
+jest.mock('../src/services/share.service', () => ({
+  deleteOldReports: jest.fn(async () => {}),
+}));
 jest.mock('../src/services/promo.service', () => ({
   expirePromoCodes: jest.fn(),
 }));

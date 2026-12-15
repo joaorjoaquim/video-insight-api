@@ -153,6 +153,9 @@ export const VideoDetailResponseSchema = Type.Object({
     format: 'date-time',
     example: '2024-01-01T00:00:00.000Z',
   }),
+  shareId: Type.Optional(
+    Type.String({ description: 'The open public link of this summary' })
+  ),
   // Absent on analyses older than version 2, whose points have no evidence.
   analysisVersion: Type.Optional(Type.Integer({ example: 2 })),
   // Dashboard fields (only when status is 'completed')

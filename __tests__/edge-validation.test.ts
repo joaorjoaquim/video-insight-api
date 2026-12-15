@@ -19,6 +19,7 @@ const dbHook = initializeConnections as jest.Mock;
 const findByEmail = getUserByEmail as jest.Mock;
 
 const VALID_BODIES: Record<string, Record<string, unknown>> = {
+  'POST /shared/:shareId/report': { reason: 'rights', message: 'mine' },
   'POST /auth/signup': { email: 'a@example.com', password: 'abcdef1' },
   'POST /auth/login': { email: 'a@example.com', password: 'abcdef1' },
   'POST /video': { videoUrl: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' },

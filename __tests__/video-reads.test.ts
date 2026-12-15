@@ -6,6 +6,9 @@ jest.mock('../src/config/redis.config', () => ({
   disconnectConnections: jest.fn(async () => {}),
   cacheService: undefined,
 }));
+jest.mock('../src/services/share.service', () => ({
+  openShareOf: jest.fn(),
+}));
 jest.mock('../src/config/db.config', () => {
   const source = {
     isInitialized: true,

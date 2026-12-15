@@ -60,6 +60,7 @@ src/
 │   ├── transcript-providers/             # gemini, supadata, videodowncut (flag), daily cap, YouTube URL parsing
 │   ├── analysis/                         # Transcript → summary, parts and points with evidence (prompts, models, quotes)
 │   ├── promo.service.ts                  # Promo code redemption (DB transaction), admin create/list
+│   ├── share.service.ts                  # Public links: open, close, what a visitor sees, reports
 │   └── cron.service.ts                   # runExpirePromoCodes, runWeeklyCreditRestore
 ├── controllers/                          # Request handlers
 │   ├── auth.controller.ts
@@ -99,6 +100,10 @@ src/
 | GET | `/video` | JWT | List user's videos (card fields only, 100 at most) |
 | GET | `/video/:id` | JWT | Get video details |
 | GET | `/video/:id/status` | JWT | Status, `step` and `progress` (under 1 kB) |
+| POST | `/video/:id/share` | JWT | Open the public link, or return the open one → `{ shareId }`. Refusals carry a `code` |
+| DELETE | `/video/:id/share` | JWT | Close it for good → `{ purged }` |
+| GET | `/shared/:shareId` | — | What a visitor sees (`toPublicSummary`, field by field). 410 closed, 404 unknown |
+| POST | `/shared/:shareId/report` | — | A visitor's report: 5 an hour per link, 100 a day in total |
 | GET | `/credits` | JWT | Balance + transaction history (limit, offset) |
 | POST | `/credits/redeem` | JWT | Redeem a promo code once per user |
 | POST | `/credits/claim/github` | no | 410: stars and forks earn nothing (D-010, GitHub policies) |
@@ -106,7 +111,7 @@ src/
 | POST | `/credits/admin/deduct` | X-Admin-Hash | Deduct credits from user |
 | POST | `/credits/admin/promo` | X-Admin-Hash | Create promo code |
 | GET | `/credits/admin/promos` | X-Admin-Hash | List all promo codes |
-| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes and expired sessions |
+| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes, expired sessions, reports older than a year |
 | GET | `/internal/cron/restore-credits` | Bearer CRON_SECRET | Restore weekly credit floor (default 100) |
 
 ---
@@ -145,6 +150,10 @@ Rules that keep it correct:
 - A Gemini window refused for overload (HTTP 5xx) is asked for up to 4 times; an answer that may have been billed is repeated at most once. `RECITATION` (the filter that blocks law read aloud) goes again as two halves.
 - Windows still missing are filled from the video's own captions (`assembleTranscript`). Without captions they show as `[trecho sem transcrição]`, up to 10% of the video; above that the captions alone are used, or the video fails with a refund.
 - Both steps must fit `maxDuration` (300 s, `vercel.json`).
+
+## Public links
+
+`video_shares`: one open link per video (partial unique index), and a closed one never opens again. Closing writes `revokedAt`, then asks the web to drop its copy (`POST {FRONTEND_URL}/api/shared/<id>/purge`). `blocked` is a takedown: nobody can open a link for that YouTube video again. `share_reports` keeps what visitors send and changes nothing by itself. Proved by `scripts/api-share-check.ts` in the workspace, on a local Postgres.
 
 ---
 

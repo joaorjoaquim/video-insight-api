@@ -149,7 +149,13 @@ export async function estimateDuration(id: string): Promise<DurationEstimate> {
 
 export async function youtubeOEmbed(
   id: string
-): Promise<{ status: number; title?: string; thumbnail?: string }> {
+): Promise<{
+  status: number;
+  title?: string;
+  thumbnail?: string;
+  channelName?: string;
+  channelUrl?: string;
+}> {
   try {
     const response = await fetch(
       `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(watchUrl(id))}`,
@@ -159,11 +165,15 @@ export async function youtubeOEmbed(
     const data = (await response.json()) as {
       title?: string;
       thumbnail_url?: string;
+      author_name?: string;
+      author_url?: string;
     };
     return {
       status: response.status,
       title: data.title,
       thumbnail: data.thumbnail_url,
+      channelName: data.author_name,
+      channelUrl: data.author_url,
     };
   } catch {
     return { status: 0 };

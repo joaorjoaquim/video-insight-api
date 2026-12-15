@@ -17,6 +17,7 @@ import {
 import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
 import { buildPipelineContext } from '../lib/fail-video';
+import { openShareOf } from '../services/share.service';
 import { vdcEnabled } from '../services/transcript-providers';
 import type { VideoState } from '../services/video-read.service';
 
@@ -195,6 +196,7 @@ export async function getVideoHandler(
         analysisVersion: video.dashboard.meta?.promptVersion,
       };
     }
+    response.shareId = await openShareOf(video.id);
     // The same speech twice doubles the answer; the plain text is only for videos without timed lines.
     if (video.dashboard?.transcript?.length) delete response.transcription;
 
