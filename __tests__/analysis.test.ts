@@ -208,6 +208,7 @@ describe('analyzeTranscript', () => {
     thesis: 'O limite descreve a vizinhança.',
     summary: ['Primeiro.', 'Segundo.'],
     topics: ['Limites', 'Derivadas'],
+    names: ['Dona Vizinhança'],
     parts: [
       { title: 'Limites', firstLine: 0 },
       { title: 'Derivadas', firstLine: 2 },
@@ -229,6 +230,24 @@ describe('analyzeTranscript', () => {
   const promptOf = (call: number) =>
     JSON.parse(String(request.mock.calls[call][1]?.body)).contents[0].parts[0]
       .text;
+
+  it('tells each part the names of the whole and the subjects of the others', async () => {
+    request
+      .mockResolvedValueOnce(gemini(outline))
+      .mockResolvedValueOnce(gemini({ points: [] }))
+      .mockResolvedValueOnce(gemini({ points: [] }));
+    await run();
+    expect(promptOf(1)).toContain('about "Limites". Other parts cover ["Derivadas"]');
+    expect(promptOf(2)).toContain('about "Derivadas". Other parts cover ["Limites"]');
+    for (const call of [1, 2]) expect(promptOf(call)).toContain('["Dona Vizinhança"]');
+
+    request.mockClear();
+    request
+      .mockResolvedValueOnce(gemini({ ...outline, names: [], parts: [outline.parts[0]] }))
+      .mockResolvedValueOnce(gemini({ points: [] }));
+    await run();
+    expect(promptOf(1)).not.toMatch(/Other parts|writes these names/);
+  });
 
   it('builds every field from the outline and the proven points', async () => {
     request

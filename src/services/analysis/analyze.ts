@@ -128,6 +128,10 @@ export async function analyzeTranscript(input: {
             transcript: numbered(part),
             title,
             part: part.title,
+            otherParts: parts
+              .filter((other) => other !== part)
+              .map((other) => other.title),
+            names: outline.value.names.slice(0, 8),
             language,
           }),
           schema: pointsSchema,

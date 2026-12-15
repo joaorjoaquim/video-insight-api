@@ -58,6 +58,7 @@ jest.mock('../src/services/transcript-providers', () => ({
   youtubeOEmbed: jest.fn(),
 }));
 
+import { PROMPT_VERSION } from '../src/services/analysis/prompts';
 import { connectionSource } from '../src/config/db.config';
 import { VideoRepository } from '../src/repositories/video.repository';
 import { CreditTransactionRepository } from '../src/repositories/credit-transaction.repository';
@@ -239,7 +240,7 @@ describe('step A', () => {
     );
     expect(query.andWhere).toHaveBeenCalledWith(
       expect.stringContaining(`'promptVersion')::int >=`),
-      { version: 2 }
+      { version: PROMPT_VERSION }
     );
     expect(claims.completeVideo).toHaveBeenCalledWith(
       1,
@@ -506,7 +507,7 @@ describe('step B and the reaper', () => {
           meta: {
             correlationId: 'vid_test',
             insightsStatus: 'complete',
-            promptVersion: 2,
+            promptVersion: PROMPT_VERSION,
             language: 'en',
             model: 'gemini-3.5-flash-lite',
             transcriptProvider: 'gemini',
