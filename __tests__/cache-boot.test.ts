@@ -4,25 +4,10 @@ import { AddressInfo } from 'net';
 import { types } from 'util';
 import logger from '../src/config/logger';
 import * as redisConfig from '../src/config/redis.config';
-import { RefreshTokenRepository } from '../src/repositories/refresh-token.repository';
-import {
-  issueRefreshToken,
-  revokeRefreshToken,
-  rotateRefreshToken,
-} from '../src/services/auth.service';
 
 jest.mock('../src/config/db.config', () => ({
   connect: jest.fn(async () => {}),
   disconnect: jest.fn(async () => {}),
-}));
-
-jest.mock('../src/repositories/refresh-token.repository', () => ({
-  RefreshTokenRepository: {
-    create: jest.fn((row) => row),
-    save: jest.fn(async (row) => row),
-    findOne: jest.fn(),
-    update: jest.fn(async () => ({})),
-  },
 }));
 
 const SAFE_ENV = {
@@ -38,11 +23,6 @@ const TOKEN = 'cache-boot-test-token';
 // Without the boot check one cache command retries for about 4.3 s. The default 5 s limit would
 // report that regression as a timeout instead of the elapsed time the assertion prints.
 const REGRESSION_TEST_TIMEOUT_MS = 15_000;
-
-const repository = RefreshTokenRepository as unknown as Record<
-  'create' | 'save' | 'findOne' | 'update',
-  jest.Mock
->;
 
 let info: jest.SpyInstance;
 let warn: jest.SpyInstance;
@@ -287,57 +267,3 @@ describe('cache check at boot (AC1) and what it logs (AC2)', () => {
   });
 });
 
-describe('refresh token without Upstash configured (AC3, Q2-01)', () => {
-  it(
-    'issues the token from Postgres without waiting on the cache',
-    async () => {
-      const startedAt = Date.now();
-      await redisConfig.initializeConnections();
-      await issueRefreshToken(1);
-      const elapsedMs = Date.now() - startedAt;
-
-      expect(elapsedMs).toBeLessThan(500);
-      expect(redisConfig.cacheService).toBeUndefined();
-      expect(repository.save).toHaveBeenCalledTimes(1);
-    },
-    REGRESSION_TEST_TIMEOUT_MS
-  );
-});
-
-describe('refresh token callers with the cache disabled (AC4)', () => {
-  beforeEach(async () => {
-    const port = await startStandIn(answersPong);
-    configureUpstash(standInUrl(port), '');
-    await redisConfig.initializeConnections();
-  });
-
-  it('rotates a stored token through Postgres alone', async () => {
-    repository.findOne.mockResolvedValueOnce({
-      id: 7,
-      userId: 42,
-      family: 'family-a',
-      expiresAt: new Date(Date.now() + 60_000),
-      revoked: false,
-    });
-
-    const rotated = await rotateRefreshToken('incoming-refresh-token');
-
-    expect(redisConfig.cacheService).toBeUndefined();
-    expect(rotated).toEqual({
-      userId: 42,
-      newToken: expect.stringMatching(/^[0-9a-f]{64}$/),
-    });
-    expect(repository.findOne).toHaveBeenCalledTimes(1);
-    expect(repository.update).toHaveBeenCalledTimes(1);
-    expect(repository.save).toHaveBeenCalledTimes(1);
-    expect(standInRequests).toBe(0);
-  });
-
-  it('revokes a token in Postgres alone', async () => {
-    await revokeRefreshToken('outgoing-refresh-token');
-
-    expect(redisConfig.cacheService).toBeUndefined();
-    expect(repository.update).toHaveBeenCalledTimes(1);
-    expect(standInRequests).toBe(0);
-  });
-});

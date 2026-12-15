@@ -15,14 +15,13 @@ export async function refreshController(
   try {
     const result = await rotateRefreshToken(incomingToken);
 
+    // A refusal leaves the cookie alone: it may already be a newer one, from a sign-in that finished meanwhile.
     if (!result) {
-      clearRefreshCookie(reply);
       return reply.status(401).send({ message: 'Invalid or expired refresh token' });
     }
 
     const user = await UserRepository.findOne({ where: { id: result.userId } });
     if (!user) {
-      clearRefreshCookie(reply);
       return reply.status(401).send({ message: 'User not found' });
     }
 
@@ -51,7 +50,7 @@ export async function logoutController(
     try {
       await revokeRefreshToken(incomingToken);
     } catch (error) {
-      request.log.warn({ error }, 'logout_revoke_failed');
+      request.log.error({ err: error }, 'logout_revoke_failed');
     }
   }
 

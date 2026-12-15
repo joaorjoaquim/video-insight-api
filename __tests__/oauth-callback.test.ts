@@ -10,19 +10,28 @@ jest.mock('../src/repositories/user.repository', () => ({
   UserRepository: {
     findOne: jest.fn(),
     create: jest.fn((user) => user),
+  },
+}));
+jest.mock('../src/config/db.config', () => {
+  const manager = {
+    query: jest.fn(async () => []),
     save: jest.fn(async (user) => ({ id: 9, ...user })),
-  },
-}));
-jest.mock('../src/repositories/refresh-token.repository', () => ({
-  RefreshTokenRepository: {
-    create: jest.fn((row) => row),
-    save: jest.fn(async () => {}),
-  },
-}));
+  };
+  return {
+    ...jest.requireActual('../src/config/db.config'),
+    connectionSource: {
+      manager,
+      getRepository: jest.fn(() => ({})),
+      transaction: jest.fn((run) => run(manager)),
+    },
+  };
+});
 
 import { buildServer } from '../src/server';
+import { connectionSource } from '../src/config/db.config';
 import { UserRepository } from '../src/repositories/user.repository';
-import { RefreshTokenRepository } from '../src/repositories/refresh-token.repository';
+
+const { manager } = connectionSource;
 
 const mocked = (fn: unknown) => fn as jest.Mock;
 const request = jest.spyOn(global, 'fetch');
@@ -213,8 +222,8 @@ describe('whose account it is', () => {
       expect(UserRepository.findOne).not.toHaveBeenCalledWith({
         where: { email: 'ana@example.com' },
       });
-      expect(UserRepository.save).not.toHaveBeenCalled();
-      expect(RefreshTokenRepository.save).not.toHaveBeenCalled();
+      expect(manager.save).not.toHaveBeenCalled();
+      expect(manager.query).not.toHaveBeenCalled();
     }
   );
 
@@ -241,16 +250,16 @@ describe('whose account it is', () => {
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({ id: 3, email: 'ana@example.com', credits: 40 });
     await signIn('google', GOOGLE);
-    expect(UserRepository.save).toHaveBeenCalledWith(
+    expect(manager.save).toHaveBeenCalledWith(
       expect.objectContaining({ id: 3, credits: 40, provider: 'google', providerId: 'g1' })
     );
 
-    mocked(UserRepository.save).mockClear();
+    mocked(manager.save).mockClear();
     await signIn('github', github, [
       { email: 'old@example.com', primary: false, verified: true },
       { email: 'ana@example.com', primary: true, verified: true },
     ]);
-    expect(UserRepository.save).toHaveBeenCalledWith(
+    expect(manager.save).toHaveBeenCalledWith(
       expect.objectContaining({
         email: 'ana@example.com',
         credits: 100,
@@ -258,6 +267,28 @@ describe('whose account it is', () => {
         githubUsername: 'ana',
         referralCode: expect.stringMatching(/^[0-9a-f]{8}$/),
       })
+    );
+  });
+
+  it('a password nobody proved goes away, with its sessions, when the owner of the e-mail arrives', async () => {
+    mocked(UserRepository.findOne)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 3, email: 'ana@example.com', password: 'hash' });
+    await signIn('google', GOOGLE);
+    expect(manager.save).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 3, password: null, provider: 'google' })
+    );
+    expect(manager.query).toHaveBeenCalledWith(
+      expect.stringMatching(/SET revoked = true WHERE "userId"/),
+      [3]
+    );
+  });
+
+  it('a password of an account its provider already opens stays', async () => {
+    mocked(UserRepository.findOne).mockResolvedValueOnce({ id: 3, password: 'hash' });
+    await signIn('google', GOOGLE);
+    expect(manager.save).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 3, password: 'hash' })
     );
   });
 });

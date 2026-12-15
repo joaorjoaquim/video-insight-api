@@ -1,122 +1,163 @@
-import crypto from 'crypto';
+import { createHash, createHmac, randomBytes } from 'crypto';
 import { FastifyReply } from 'fastify';
-import { cacheService } from '../config/redis.config';
-import { RefreshTokenRepository } from '../repositories/refresh-token.repository';
+import type { EntityManager } from 'typeorm';
+import { connectionSource } from '../config/db.config';
+import { requireJwtSecret } from '../config/jwt-secret';
+import logger from '../config/logger';
 
-const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
-const REFRESH_TTL_MS = REFRESH_TTL_SECONDS * 1000;
+const LIFETIME_DAYS = 30;
+// Two tabs, or a browser that missed the answer, may present a token that was just used. Later than this, it is a copy.
+const GRACE_SECONDS = 60;
+const SESSION_LOCK = 160901;
 
-const COOKIE_BASE = {
-  httpOnly: true,
-  path: '/',
-  sameSite: 'lax' as const,
-  maxAge: REFRESH_TTL_SECONDS,
-};
-
-function generateToken(): string {
-  return crypto.randomBytes(32).toString('hex');
-}
-
-function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
-}
-
-function redisKey(hash: string): string {
-  return `refresh:${hash}`;
-}
-
-function cookieOptions() {
-  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
-  const useSecure = frontendUrl.startsWith('https://');
+function cookieScope() {
   const domain = process.env.COOKIE_DOMAIN;
-  return {
-    ...COOKIE_BASE,
-    secure: useSecure,
-    ...(domain ? { domain } : {}),
-  };
+  return { path: '/', ...(domain ? { domain } : {}) };
 }
 
 export function setRefreshCookie(reply: FastifyReply, token: string): void {
-  reply.setCookie('refresh_token', token, cookieOptions());
+  reply.setCookie('refresh_token', token, {
+    ...cookieScope(),
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: (process.env.FRONTEND_URL ?? '').startsWith('https://'),
+    maxAge: LIFETIME_DAYS * 24 * 60 * 60,
+  });
 }
 
 export function clearRefreshCookie(reply: FastifyReply): void {
-  reply.clearCookie('refresh_token', {
-    path: '/',
-    ...(process.env.COOKIE_DOMAIN ? { domain: process.env.COOKIE_DOMAIN } : {}),
-  });
+  reply.clearCookie('refresh_token', cookieScope());
 }
 
-async function saveToDb(hash: string, userId: number, family: string): Promise<void> {
-  const repo = RefreshTokenRepository;
-  await repo.save(
-    repo.create({
-      tokenHash: hash,
-      userId,
-      family,
-      expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
-    })
+const hashOf = (token: string) =>
+  createHash('sha256').update(token).digest('hex');
+
+// Derived, not drawn: two requests with the same token reach the same next one, with nothing to choose between.
+function successorOf(token: string): string {
+  const key = createHmac('sha256', requireJwtSecret())
+    .update('refresh-successor')
+    .digest();
+  return createHmac('sha256', key).update(token).digest('hex');
+}
+
+interface StoredToken {
+  id: number;
+  userId: number;
+  family: string | null;
+  revoked: boolean;
+  isExpired: boolean;
+  isRecent: boolean;
+}
+
+// Ages are compared by the database: these columns have no time zone.
+async function find(
+  manager: EntityManager,
+  token: string
+): Promise<StoredToken | undefined> {
+  const [row] = await manager.query(
+    `SELECT id, "userId", family, revoked, "expiresAt" <= now() AS "isExpired",
+            "createdAt" > now() - make_interval(secs => $2) AS "isRecent"
+       FROM refresh_tokens WHERE "tokenHash" = $1`,
+    [hashOf(token), GRACE_SECONDS]
+  );
+  return row;
+}
+
+async function store(
+  manager: EntityManager,
+  token: string,
+  userId: number,
+  family: string
+): Promise<void> {
+  await manager.query(
+    `INSERT INTO refresh_tokens ("tokenHash", "userId", family, "expiresAt")
+     VALUES ($1, $2, $3, now() + make_interval(days => $4))`,
+    [hashOf(token), userId, family, LIFETIME_DAYS]
   );
 }
 
-export async function issueRefreshToken(userId: number, family?: string): Promise<string> {
-  const token = generateToken();
-  const hash = hashToken(token);
-  const tokenFamily = family ?? generateToken();
+const revoke = (manager: EntityManager, id: number, family: string | null) =>
+  manager.query(
+    `UPDATE refresh_tokens SET revoked = true WHERE (id = $1 OR family = $2) AND NOT revoked`,
+    [id, family]
+  );
 
-  if (cacheService) {
-    try {
-      await cacheService.set(redisKey(hash), { userId, family: tokenFamily }, REFRESH_TTL_SECONDS);
-      return token;
-    } catch {
-      // Redis unavailable — fall through to DB
-    }
-  }
+const lock = (manager: EntityManager, userId: number) =>
+  manager.query('SELECT pg_advisory_xact_lock($1, $2)', [SESSION_LOCK, userId]);
 
-  await saveToDb(hash, userId, tokenFamily);
+/** Runs alone among everything that changes this person's sessions, with the token as it is once the turn comes. */
+function withToken<T>(
+  token: string,
+  run: (manager: EntityManager, stored: StoredToken) => Promise<T>
+): Promise<T | null> {
+  return connectionSource.transaction(async (manager) => {
+    const seen = await find(manager, token);
+    if (!seen) return null;
+    await lock(manager, seen.userId);
+    const stored = await find(manager, token);
+    return stored ? run(manager, stored) : null;
+  });
+}
+
+const newToken = () => randomBytes(32).toString('hex');
+
+export async function issueRefreshToken(userId: number): Promise<string> {
+  const token = newToken();
+  await store(connectionSource.manager, token, userId, newToken());
   return token;
 }
 
-export async function rotateRefreshToken(
-  incomingToken: string
+/** Trades a refresh token for the next one. Null when it opens nothing any more. */
+export function rotateRefreshToken(
+  presented: string
 ): Promise<{ userId: number; newToken: string } | null> {
-  const hash = hashToken(incomingToken);
+  return withToken(presented, async (manager, stored) => {
+    const { id, userId } = stored;
+    if (stored.isExpired) return null;
 
-  if (cacheService) {
-    try {
-      const record = await cacheService.get<{ userId: number; family: string }>(redisKey(hash));
-      if (record) {
-        await cacheService.del(redisKey(hash));
-        const newToken = await issueRefreshToken(record.userId, record.family);
-        return { userId: record.userId, newToken };
-      }
-    } catch {
-      // Redis unavailable — fall through to DB
+    let token = successorOf(presented);
+    if (!stored.revoked) {
+      await revoke(manager, id, null);
+      await store(manager, token, userId, stored.family ?? newToken());
+      return { userId, newToken: token };
     }
-  }
 
-  const record = await RefreshTokenRepository.findOne({
-    where: { tokenHash: hash, revoked: false },
+    let next = await find(manager, token);
+    if (next && !next.isRecent) {
+      await revoke(manager, next.id, next.family);
+      logger.warn({ userId }, 'refresh_reuse_detected');
+      return null;
+    }
+    while (next?.revoked) {
+      token = successorOf(token);
+      next = await find(manager, token);
+    }
+    return next ? { userId, newToken: token } : null;
   });
-
-  if (!record || record.expiresAt < new Date()) return null;
-
-  await RefreshTokenRepository.update(record.id, { revoked: true });
-  const newToken = await issueRefreshToken(record.userId, record.family ?? undefined);
-  return { userId: record.userId, newToken };
 }
 
+/** Ends the session this token belongs to, whichever of its tokens is presented. */
 export async function revokeRefreshToken(token: string): Promise<void> {
-  const hash = hashToken(token);
+  await withToken(token, (manager, { id, family }) =>
+    revoke(manager, id, family)
+  );
+}
 
-  if (cacheService) {
-    try {
-      await cacheService.del(redisKey(hash));
-      return;
-    } catch {
-      // Redis unavailable — fall through to DB
-    }
-  }
+/** Ends every session of a person. */
+export async function revokeAllForUser(
+  manager: EntityManager,
+  userId: number
+): Promise<void> {
+  await lock(manager, userId);
+  await manager.query(
+    `UPDATE refresh_tokens SET revoked = true WHERE "userId" = $1 AND NOT revoked`,
+    [userId]
+  );
+}
 
-  await RefreshTokenRepository.update({ tokenHash: hash }, { revoked: true });
+/** Expired a day ago or more, so a token refused today can still be told from one that never existed. */
+export async function deleteExpiredSessions(): Promise<void> {
+  await connectionSource.query(
+    `DELETE FROM refresh_tokens WHERE "expiresAt" < now() - interval '1 day'`
+  );
 }

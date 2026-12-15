@@ -106,14 +106,14 @@ src/
 | POST | `/credits/admin/deduct` | X-Admin-Hash | Deduct credits from user |
 | POST | `/credits/admin/promo` | X-Admin-Hash | Create promo code |
 | GET | `/credits/admin/promos` | X-Admin-Hash | List all promo codes |
-| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Mark expired promo codes inactive |
+| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes and expired sessions |
 | GET | `/internal/cron/restore-credits` | Bearer CRON_SECRET | Restore weekly credit floor (default 100) |
 
 ---
 
 ## Auth
 
-JWT expiry: 15 days. Token returned on signup/login/OAuth callback.
+Access token: 15 minutes, returned on signup/login/refresh. Refresh token: 30 days, HttpOnly cookie, only its hash in `refresh_tokens`. Each use trades it for one successor, derived from it, under a lock per person (`src/services/auth.service.ts`): the same token presented again within 60 s gets the live one, later it ends the whole session. `revokeAllForUser` ends every session of a person. Proved by `scripts/api-session-check.ts` in the workspace, on a local Postgres.
 
 OAuth providers: `google`, `discord`, `github`. A sign-in is tied to the browser that started it (`src/lib/oauth-transaction.ts`: signed 10-minute cookie, `state`, PKCE), and an e-mail the provider does not say it confirmed never opens or creates an account.
 

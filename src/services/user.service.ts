@@ -1,8 +1,10 @@
 import { randomBytes } from 'crypto';
+import { connectionSource } from '../config/db.config';
 import { UserRepository } from '../repositories/user.repository';
 import { UserEntity } from '../entities/User';
 import bcrypt from 'bcrypt';
 import logger from '../config/logger';
+import { revokeAllForUser } from './auth.service';
 import type { OAuthProfile, OAuthProvider } from './oauth.service';
 
 const BCRYPT_ROUNDS = 10;
@@ -52,6 +54,7 @@ export async function createOrUpdateOAuthUser(
 ): Promise<Partial<UserEntity> | null> {
   const { providerId, email, emailVerified, name, avatarUrl } = profile;
   let user = await UserRepository.findOne({ where: { providerId, provider } });
+  let hadPassword = false;
 
   if (!user) {
     if (!email || !emailVerified) return null;
@@ -60,6 +63,9 @@ export async function createOrUpdateOAuthUser(
       UserRepository.create({ email, password: null, credits: 100 });
     user.provider = provider;
     user.providerId = providerId;
+    // Whoever chose that password never proved the e-mail is theirs, and now its owner is here.
+    hadPassword = !!user.password;
+    user.password = null;
   }
 
   user.name = name;
@@ -68,7 +74,13 @@ export async function createOrUpdateOAuthUser(
   if (profile.githubId) user.githubId = profile.githubId;
   if (!user.referralCode) user.referralCode = generateReferralCode();
 
-  const savedUser = await UserRepository.save(user);
+  const savedUser = await connectionSource.transaction(async (manager) => {
+    if (hadPassword) {
+      await revokeAllForUser(manager, user.id);
+      logger.warn({ userId: user.id, provider }, 'unproven_password_dropped');
+    }
+    return manager.save(user);
+  });
   logger.info({ userId: savedUser.id, provider }, 'oauth_user_upserted');
 
   const { password, ...userWithoutPassword } = savedUser;
