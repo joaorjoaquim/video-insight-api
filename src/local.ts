@@ -1,4 +1,4 @@
-import app from './server';
+import { buildServer } from './server';
 import dotenv from 'dotenv';
 import { connect } from './config/db.config';
 import pino from 'pino';
@@ -6,6 +6,8 @@ import cron from 'node-cron';
 import { runExpirePromoCodes, runWeeklyCreditRestore } from './services/cron.service';
 
 dotenv.config();
+
+const app = buildServer();
 
 const logger = pino();
 

@@ -162,8 +162,6 @@ export function buildServer() {
   return app;
 }
 
-export default buildServer();
-
 process.on('SIGINT', async () => {
   await disconnectConnections();
   process.exit(0);
