@@ -108,11 +108,11 @@ export async function grantCreditsHandler(
 
     if (result.success) {
       // Log successful operation
-      request.log.info('Admin credit grant successful', {
+      request.log.info({
         amount,
         userId,
         description: sanitizedDescription,
-      });
+      }, 'admin_credit_grant_successful');
 
       return reply.status(200).send({
         message: result.message,
@@ -120,11 +120,11 @@ export async function grantCreditsHandler(
       });
     } else {
       // Log failed operation
-      request.log.warn('Admin credit grant failed', {
+      request.log.warn({
         reason: result.message,
         amount,
         userId,
-      });
+      }, 'admin_credit_grant_refused');
 
       return reply.status(400).send({
         message: result.message,
@@ -184,11 +184,11 @@ export async function deductCreditsHandler(
 
     if (result.success) {
       // Log successful operation
-      request.log.info('Admin credit deduction successful', {
+      request.log.info({
         amount,
         userId,
         description: sanitizedDescription,
-      });
+      }, 'admin_credit_deduction_successful');
 
       return reply.status(200).send({
         message: result.message,
@@ -196,11 +196,11 @@ export async function deductCreditsHandler(
       });
     } else {
       // Log failed operation
-      request.log.warn('Admin credit deduction failed', {
+      request.log.warn({
         reason: result.message,
         amount,
         userId,
-      });
+      }, 'admin_credit_deduction_refused');
 
       return reply.status(400).send({
         message: result.message,

@@ -35,13 +35,12 @@ export function buildServer() {
       customOptions: { removeAdditional: false },
       plugins: [
         addFormats,
-        (ajv) => {
+        (ajv) =>
           ajv.addKeyword({
             keyword: 'example',
             metaSchema: {},
             validate: () => true,
-          });
-        },
+          }),
       ],
     },
   });
