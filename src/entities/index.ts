@@ -2,6 +2,7 @@ import { CreditTransactionEntity } from './CreditTransaction';
 import { DeletedUsageEntity } from './DeletedUsage';
 import { PromoCodeEntity } from './PromoCode';
 import { PromoCodeRedemptionEntity } from './PromoCodeRedemption';
+import { RateLimitHitEntity } from './RateLimitHit';
 import { RefreshTokenEntity } from './RefreshToken';
 import { ShareReportEntity } from './ShareReport';
 import { UserEntity } from './User';
@@ -15,6 +16,7 @@ export const entities = [
   DeletedUsageEntity,
   PromoCodeEntity,
   PromoCodeRedemptionEntity,
+  RateLimitHitEntity,
   RefreshTokenEntity,
   ShareReportEntity,
   UserEntity,

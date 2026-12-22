@@ -7,14 +7,16 @@ import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import addFormats from 'ajv-formats';
 import { errorHandler } from './plugins/errorHandler';
+import sharedLimits from './plugins/rate-limit';
 import routes from './routes';
 import {
   initializeConnections,
   disconnectConnections,
-  cacheService,
 } from './config/redis.config';
+import type { RateLimitStore } from './lib/rate-limit';
+import { postgresRateLimitStore } from './lib/rate-limit-store';
 
-export function buildServer() {
+export function buildServer(options: { rateLimitStore?: RateLimitStore } = {}) {
   const isVercel = process.env.VERCEL === '1' || process.env.VERCEL_ENV;
   
   const app = Fastify({
@@ -54,11 +56,11 @@ export function buildServer() {
   app.register(cookie);
   app.register(helmet, { contentSecurityPolicy: false });
 
+  // A burst guard in the memory of this instance, per address. The limits that hold across instances are in
+  // src/config/rate-limits.ts and count in Postgres (plugins/rate-limit).
   app.register(rateLimit, {
     max: 100,
     timeWindow: '1 minute',
-    redis: process.env.RATE_LIMIT_REDIS_URL ? undefined : cacheService,
-    skipOnError: true,
     errorResponseBuilder: (_request, context) =>
       Object.assign(new Error(`Too many requests, retry in ${context.after}`), {
         statusCode: context.statusCode,
@@ -157,6 +159,9 @@ export function buildServer() {
   app.setErrorHandler(errorHandler);
 
   app.register(require('./plugins/auth').default);
+  app.register(sharedLimits, {
+    store: options.rateLimitStore ?? postgresRateLimitStore,
+  });
   app.register(routes);
 
   return app;

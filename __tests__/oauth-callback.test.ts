@@ -1,5 +1,10 @@
 import './helpers/safe-env';
-import type { FastifyInstance } from 'fastify';
+import type {
+  FastifyBaseLogger,
+  FastifyInstance,
+  InjectOptions,
+  LightMyRequestResponse,
+} from 'fastify';
 
 jest.mock('../src/config/redis.config', () => ({
   initializeConnections: jest.fn(async () => {}),
@@ -30,6 +35,7 @@ jest.mock('../src/config/db.config', () => {
 import { buildServer } from '../src/server';
 import { connectionSource } from '../src/config/db.config';
 import { UserRepository } from '../src/repositories/user.repository';
+import { MemoryRateLimitStore } from './helpers/memory-rate-limit-store';
 
 const { manager } = connectionSource;
 
@@ -59,10 +65,13 @@ beforeEach(() => {
 });
 
 type Provider = 'google' | 'discord' | 'github';
+type Server = {
+  inject(options: InjectOptions): Promise<LightMyRequestResponse>;
+};
 
 /** Presses the provider's button: what goes to the provider and what stays in the browser. */
-async function begin(provider: Provider) {
-  const res = await app.inject({ url: `/auth/oauth/${provider}` });
+async function begin(provider: Provider, server: Server = app) {
+  const res = await server.inject({ url: `/auth/oauth/${provider}` });
   const url = new URL(String(res.headers.location));
   const cookie = res.cookies.find(({ name }) => name === COOKIE);
   return { res, url, cookie, state: url.searchParams.get('state') ?? '' };
@@ -71,9 +80,10 @@ async function begin(provider: Provider) {
 const comeBack = (
   provider: Provider,
   query: Record<string, string>,
-  cookie?: string
+  cookie?: string,
+  server: Server = app
 ) =>
-  app.inject({
+  server.inject({
     url: `/auth/callback/${provider}?${new URLSearchParams(query)}`,
     ...(cookie && { cookies: { [COOKIE]: cookie } }),
   });
@@ -290,5 +300,63 @@ describe('whose account it is', () => {
     expect(manager.save).toHaveBeenCalledWith(
       expect.objectContaining({ id: 3, password: 'hash' })
     );
+  });
+});
+
+describe('too many from one address', () => {
+  // A server and a store of its own: `app` counts in a store that fails at once here, so its callbacks are never
+  // limited, and with a working one the callbacks of the cases above would meet this limit.
+  const store = new MemoryRateLimitStore();
+  const spyLogger = {
+    ...Object.fromEntries(
+      ['fatal', 'error', 'warn', 'info', 'debug', 'trace'].map((level) => [level, jest.fn()])
+    ),
+    child: () => spyLogger,
+  } as Record<string, jest.Mock> & { child: () => unknown };
+  let limited: FastifyInstance;
+  const browser: Server = {
+    inject: (options) => limited.inject({ ...options, remoteAddress: '203.0.113.20' }),
+  };
+
+  beforeAll(async () => {
+    limited = buildServer({ rateLimitStore: store });
+    // `oauth_error` goes through the request's own logger, made per request.
+    limited.addHook('onRequest', async (request) => {
+      request.log = spyLogger as unknown as FastifyBaseLogger;
+    });
+    await limited.ready();
+  });
+  afterAll(() => limited.close());
+
+  const oauthErrors = () =>
+    spyLogger.error.mock.calls.filter(([, message]) => message === 'oauth_error');
+
+  it('the 21st sign-in in ten minutes ends on our page, with nothing asked of the provider and no error logged', async () => {
+    const answered = [];
+    for (let n = 1; n <= 21; n++) {
+      const { state, cookie } = await begin('google', browser);
+      answers(GOOGLE);
+      answered.push(await comeBack('google', { code: 'c', state }, cookie?.value, browser));
+    }
+
+    for (const res of answered.slice(0, 20)) {
+      expect(res.headers.location).toBe(CALLBACK);
+      expect(sessionCookie(res)).toBeDefined();
+    }
+    const refused = answered[20];
+    expect(refused.statusCode).toBe(302);
+    expect(refused.headers.location).toBe(`${CALLBACK}?error=oauth_failed`);
+    expect(Number(refused.headers['retry-after'])).toBe(600);
+    expect(sessionCookie(refused)).toBeUndefined();
+
+    // Two requests to the provider for each of the 20 that got in: the token and the profile.
+    expect(request).toHaveBeenCalledTimes(40);
+    expect(store.hitsOf('oauth_callback_ip')).toBe(21);
+    expect(new Set(store.keys).size).toBe(1);
+    expect(oauthErrors()).toEqual([]);
+
+    const unknown = await browser.inject({ url: '/auth/callback/myspace?code=c' });
+    expect(unknown.headers.location).toBe(`${CALLBACK}?error=oauth_failed`);
+    expect(oauthErrors()).toHaveLength(1);
   });
 });

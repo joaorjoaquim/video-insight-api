@@ -6,15 +6,18 @@ export function errorHandler(
   request: FastifyRequest,
   reply: FastifyReply
 ) {
-  logger.error(
-    {
-      err: error,
-      method: request.method,
-      url: request.url,
-      requestId: request.id,
-    },
-    'unhandled_request_error'
-  );
+  // A refused request is not a failure: its 429 is in the request line, and the shared limiter logs `rate_limited`.
+  if (error.code !== 'RATE_LIMITED') {
+    logger.error(
+      {
+        err: error,
+        method: request.method,
+        url: request.url,
+        requestId: request.id,
+      },
+      'unhandled_request_error'
+    );
+  }
 
   const statusCode =
     error.statusCode && error.statusCode < 500 ? error.statusCode : 500;

@@ -36,7 +36,7 @@ export async function videoRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/',
     {
-      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+      preHandler: fastify.limit('video_user'),
       schema: {
         body: CreateVideoBodySchema,
         response: {
@@ -195,6 +195,7 @@ export async function videoRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/:id/share',
     {
+      preHandler: fastify.limit('share_user'),
       schema: {
         params: GetVideoParamsSchema,
         response: {
@@ -211,6 +212,7 @@ export async function videoRoutes(fastify: FastifyInstance) {
   fastify.delete(
     '/:id/share',
     {
+      preHandler: fastify.limit('share_user'),
       schema: {
         params: GetVideoParamsSchema,
         response: {

@@ -41,13 +41,6 @@ export async function creditRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/redeem',
     {
-      config: {
-        rateLimit: {
-          max: 5,
-          timeWindow: '1 hour',
-          keyGenerator: (request) => `redeem:${(request.user as any)?.userId ?? request.ip}`,
-        },
-      },
       schema: {
         body: Type.Object({
           code: Type.String({ minLength: 1, maxLength: 50 }),
@@ -63,7 +56,7 @@ export async function creditRoutes(fastify: FastifyInstance) {
           500: ErrorResponseSchema,
         },
       },
-      preHandler: [fastify.authenticate],
+      preHandler: [fastify.authenticate, fastify.limit('redeem_user')],
     },
     redeemPromoCodeHandler
   );
@@ -88,13 +81,13 @@ export async function creditRoutes(fastify: FastifyInstance) {
       })
   );
 
-  // Admin routes — strict rate limit: 10 req per 15 min per IP
-  const adminRateLimit = { max: 10, timeWindow: '15 minutes' };
+  // The four admin routes share one bucket per address (admin_ip).
+  const limitAdmin = fastify.limit('admin_ip');
 
   fastify.post(
     '/admin/grant',
     {
-      config: { rateLimit: adminRateLimit },
+      preHandler: limitAdmin,
       schema: {
         hide: true,
         body: AdminCreditRequestSchema,
@@ -112,7 +105,7 @@ export async function creditRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/admin/deduct',
     {
-      config: { rateLimit: adminRateLimit },
+      preHandler: limitAdmin,
       schema: {
         hide: true,
         body: AdminCreditRequestSchema,
@@ -131,7 +124,7 @@ export async function creditRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/admin/promo',
     {
-      config: { rateLimit: adminRateLimit },
+      preHandler: limitAdmin,
       schema: {
         hide: true,
         body: Type.Object({
@@ -156,7 +149,7 @@ export async function creditRoutes(fastify: FastifyInstance) {
   fastify.get(
     '/admin/promos',
     {
-      config: { rateLimit: adminRateLimit },
+      preHandler: limitAdmin,
       schema: {
         hide: true,
         response: {

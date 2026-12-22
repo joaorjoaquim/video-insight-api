@@ -39,7 +39,7 @@ export async function sharedRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/:shareId/report',
     {
-      config: { rateLimit: { max: 5, timeWindow: '1 hour' } },
+      preHandler: fastify.limit('report_ip'),
       schema: {
         params: ShareParamsSchema,
         body: ShareReportBodySchema,

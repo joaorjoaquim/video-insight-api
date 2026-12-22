@@ -25,6 +25,10 @@ jest.mock('../src/services/account.service', () => ({
 jest.mock('../src/services/promo.service', () => ({
   expirePromoCodes: jest.fn(),
 }));
+jest.mock('../src/lib/rate-limit-store', () => ({
+  ...jest.requireActual('../src/lib/rate-limit-store'),
+  deleteExpiredRateLimits: jest.fn(),
+}));
 
 import { buildServer } from '../src/server';
 import { UserRepository } from '../src/repositories/user.repository';
@@ -35,6 +39,7 @@ import {
 } from '../src/services/auth.service';
 import { runExpirePromoCodes } from '../src/services/cron.service';
 import { expirePromoCodes } from '../src/services/promo.service';
+import { deleteExpiredRateLimits } from '../src/lib/rate-limit-store';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
 let app: FastifyInstance;
@@ -107,5 +112,15 @@ describe('the daily clean-up', () => {
     expect(deleteExpiredSessions).toHaveBeenCalledTimes(1);
     await expect(runExpirePromoCodes()).rejects.toThrow('sessions');
     await expect(runExpirePromoCodes()).resolves.toEqual({ expired: 2 });
+  });
+
+  it('removes the ended rate-limit windows, and a failure there does not stop the other parts', async () => {
+    mocked(expirePromoCodes).mockResolvedValue(2);
+    mocked(deleteExpiredRateLimits).mockRejectedValueOnce(new Error('limits')).mockResolvedValue([0]);
+    await expect(runExpirePromoCodes()).rejects.toThrow('limits');
+    expect(expirePromoCodes).toHaveBeenCalledTimes(1);
+    expect(deleteExpiredSessions).toHaveBeenCalledTimes(1);
+    await expect(runExpirePromoCodes()).resolves.toEqual({ expired: 2 });
+    expect(deleteExpiredRateLimits).toHaveBeenCalledTimes(2);
   });
 });

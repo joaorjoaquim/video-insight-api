@@ -134,12 +134,6 @@ The project supports two forms of database configuration:
 - **Format**: `redis://host:port`
 - **Example**: `REDIS_URL=redis://localhost:6379`
 
-### `RATE_LIMIT_REDIS_URL`
-- **Description**: Redis connection URL for rate limiting
-- **Type**: String
-- **Format**: `redis://host:port`
-- **Example**: `RATE_LIMIT_REDIS_URL=redis://localhost:6379`
-
 ### `UPSTASH_REDIS_REST_URL`
 - **Description**: Upstash Redis REST URL (managed service)
 - **Type**: String

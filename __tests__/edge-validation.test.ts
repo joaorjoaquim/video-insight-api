@@ -14,6 +14,7 @@ jest.mock('../src/services/user.service', () => ({
 import { buildServer } from '../src/server';
 import { initializeConnections } from '../src/config/redis.config';
 import { getUserByEmail } from '../src/services/user.service';
+import { MemoryRateLimitStore } from './helpers/memory-rate-limit-store';
 
 const dbHook = initializeConnections as jest.Mock;
 const findByEmail = getUserByEmail as jest.Mock;
@@ -30,8 +31,10 @@ const VALID_BODIES: Record<string, Record<string, unknown>> = {
   'POST /credits/admin/promo': { code: 'X', credits: 5 },
 };
 
+// Without a store of its own the real one fails at once (no database here), and the routes that grant credits
+// answer 503 instead of reaching their handlers.
 async function buildApp(onRoute?: (route: RouteOptions) => void): Promise<FastifyInstance> {
-  const app = buildServer();
+  const app = buildServer({ rateLimitStore: new MemoryRateLimitStore() });
   if (onRoute) app.addHook('onRoute', onRoute);
   await app.ready();
   return app;

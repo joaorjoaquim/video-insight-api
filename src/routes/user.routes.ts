@@ -59,12 +59,11 @@ export async function userRoutes(fastify: FastifyInstance) {
   fastify.get<{ Querystring: { after: number } }>(
     '/me/export',
     {
-      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
       schema: {
         querystring: ExportQuerySchema,
         response: { 200: AccountExportSchema, '4xx': AccountRefusalSchema },
       },
-      preHandler: [fastify.authenticate],
+      preHandler: [fastify.authenticate, fastify.limit('export_user')],
     },
     exportAccountHandler
   );
@@ -72,12 +71,11 @@ export async function userRoutes(fastify: FastifyInstance) {
   fastify.delete<{ Body: { confirm: string } }>(
     '/me',
     {
-      config: { rateLimit: { max: 10, timeWindow: '1 hour' } },
       schema: {
         body: DeleteAccountBodySchema,
         response: { 204: Type.Null(), '4xx': AccountRefusalSchema },
       },
-      preHandler: [fastify.authenticate],
+      preHandler: [fastify.authenticate, fastify.limit('delete_user')],
     },
     deleteAccountHandler
   );

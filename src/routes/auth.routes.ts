@@ -12,6 +12,7 @@ import {
   oauthFailed,
 } from '../controllers/auth.controller';
 import { refreshController, logoutController } from '../controllers/refresh.controller';
+import { hasOAuthTransaction } from '../lib/oauth-transaction';
 import {
   LoginBodySchema,
   SignupBodySchema,
@@ -29,7 +30,9 @@ function failOnOurPage(
   request: FastifyRequest,
   reply: FastifyReply
 ) {
-  request.log.error({ reason: error.message }, 'oauth_error');
+  if (error.code !== 'RATE_LIMITED') {
+    request.log.error({ reason: error.message }, 'oauth_error');
+  }
   return oauthFailed(reply);
 }
 
@@ -38,11 +41,14 @@ const noStore = async (_request: FastifyRequest, reply: FastifyReply) => {
 };
 
 export async function authRoutes(fastify: FastifyInstance) {
+  const limitRefresh = fastify.limit('refresh_ip');
+  const limitCallback = fastify.limit('oauth_callback_ip');
+
   // Signup route
   fastify.post(
     '/signup',
     {
-      config: { rateLimit: { max: 10, timeWindow: '1 hour' } },
+      preHandler: fastify.limit('signup_ip'),
       schema: {
         body: SignupBodySchema,
         response: {
@@ -59,7 +65,7 @@ export async function authRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/login',
     {
-      config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+      preHandler: fastify.limit('login_ip', 'login_ip_hour', 'login_email'),
       schema: {
         body: LoginBodySchema,
         response: {
@@ -96,6 +102,11 @@ export async function authRoutes(fastify: FastifyInstance) {
         }),
       },
       onRequest: noStore,
+      // Without the cookie of a sign-in in progress the handler calls no provider and writes nothing, and any page
+      // can make a browser ask for this address: counted, it would refuse the visitor's own sign-in.
+      preHandler: async (request, reply) => {
+        if (hasOAuthTransaction(request)) await limitCallback(request, reply);
+      },
       errorHandler: failOnOurPage,
     },
     oauthCallbackController
@@ -105,6 +116,10 @@ export async function authRoutes(fastify: FastifyInstance) {
   fastify.post(
     '/refresh',
     {
+      // Without the cookie the handler answers 401 with no query, and every visitor of the landing gets there.
+      preHandler: async (request, reply) => {
+        if (request.cookies?.refresh_token) await limitRefresh(request, reply);
+      },
       schema: {
         response: {
           200: RefreshResponseSchema,

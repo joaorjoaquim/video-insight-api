@@ -23,6 +23,10 @@ function cookie() {
   };
 }
 
+/** Whether this browser has a sign-in in progress. Says nothing about it being valid: `endOAuth` decides that. */
+export const hasOAuthTransaction = (request: FastifyRequest): boolean =>
+  Boolean(request.cookies?.[cookie().name]);
+
 // A key of its own: the same secret signs the access tokens, and neither may pass for the other.
 function sign(payload: string): string {
   const key = createHmac('sha256', requireJwtSecret())

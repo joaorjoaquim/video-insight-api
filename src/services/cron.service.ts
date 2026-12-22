@@ -6,6 +6,7 @@ import { deleteLeftovers, deleteOldEvents } from './account.service';
 import { deleteExpiredSessions } from './auth.service';
 import { expirePromoCodes } from './promo.service';
 import { deleteOldReports } from './share.service';
+import { deleteExpiredRateLimits } from '../lib/rate-limit-store';
 import logger from '../config/logger';
 
 export const WEEKLY_CREDIT_FLOOR = parseInt(process.env.WEEKLY_CREDIT_FLOOR || '100', 10);
@@ -22,6 +23,7 @@ export async function runExpirePromoCodes(): Promise<{ expired: number }> {
     deleteOldReports(),
     deleteOldEvents(),
     deleteLeftovers(),
+    deleteExpiredRateLimits(),
   ]);
 
   const failures = parts.flatMap((part) =>

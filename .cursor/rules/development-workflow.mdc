@@ -57,15 +57,11 @@
      REDIS_URL=redis://localhost:6379
      UPSTASH_REDIS_REST_URL=
      UPSTASH_REDIS_REST_TOKEN=
-     RATE_LIMIT_REDIS_URL=redis://localhost:6379
 
      # AWS Services (Optional)
      AWS_REGION=
      AWS_ACCESS_KEY_ID=
      AWS_SECRET_ACCESS_KEY=
-
-     # Rate Limiting
-     RATE_LIMIT_REDIS_URL=redis://localhost:6379
 
      # External Services (Optional)
      STRIPE_SECRET_KEY=sk_test_...

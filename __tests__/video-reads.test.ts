@@ -46,6 +46,7 @@ import { VideoRepository } from '../src/repositories/video.repository';
 import { claimForTranscription } from '../src/lib/claim-video';
 import { createVideoWithCredits } from '../src/services/submission.service';
 import { getProgress, type VideoState } from '../src/services/video-read.service';
+import { MemoryRateLimitStore } from './helpers/memory-rate-limit-store';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
 
@@ -77,7 +78,7 @@ let app: FastifyInstance;
 let headers: Record<string, string>;
 
 beforeAll(async () => {
-  app = buildServer();
+  app = buildServer({ rateLimitStore: new MemoryRateLimitStore() });
   await app.ready();
   headers = { authorization: `Bearer ${app.jwt.sign({ userId: 7, email: 'a@example.com' })}` };
 });
@@ -222,12 +223,22 @@ describe('submission answers', () => {
     expect(claimForTranscription).toHaveBeenCalledWith(1);
   });
 
-  it('brakes an address that keeps posting, with a code of its own', async () => {
+  it('brakes a person who keeps posting, with a code of its own', async () => {
     mocked(createVideoWithCredits).mockResolvedValue({ ok: false, code: 'UNSUPPORTED_URL', message: 'm' });
     let res = await post();
     for (let i = 0; i < 12 && res.statusCode !== 429; i++) res = await post();
     expect(res.statusCode).toBe(429);
     expect(res.json().code).toBe('RATE_LIMITED');
+
+    // Somebody else behind the same address is not braked.
+    const other = { authorization: `Bearer ${app.jwt.sign({ userId: 8, email: 'b@example.com' })}` };
+    const theirs = await app.inject({
+      method: 'POST',
+      url: '/video',
+      headers: other,
+      payload: { videoUrl: 'https://youtu.be/dQw4w9WgXcQ' },
+    });
+    expect(theirs.statusCode).toBe(422);
   });
 });
 

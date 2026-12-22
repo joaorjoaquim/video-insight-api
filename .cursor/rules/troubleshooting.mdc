@@ -168,9 +168,9 @@ npm run migration:revert # Rollback last migration
 ### Rate Limiting Issues
 
 **Problem**: Too many requests error
-**Check**: [src/server.ts](mdc:src/server.ts) rate limit configuration
-**Current limit**: 100 requests per minute per IP
-**Redis requirement**: Verify `RATE_LIMIT_REDIS_URL` is configured
+**Check**: [src/config/rate-limits.ts](mdc:src/config/rate-limits.ts) for the shared limits (counted in the Postgres table `rate_limit_hits`), and [src/server.ts](mdc:src/server.ts) for the in-memory guard of 100 requests per minute per IP per instance
+**Refused with 503 `RATE_LIMIT_UNAVAILABLE`** (redeem and admin routes): the store failed; look for `rate_limit_store_error` in the log (`errorCode` `42P01` is the missing table)
+**Reset locally**: `DELETE FROM rate_limit_hits`
 
 ### Plugin Registration Errors
 

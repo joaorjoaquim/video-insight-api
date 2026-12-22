@@ -151,10 +151,10 @@ This backend provides a comprehensive API with video processing, AI-powered insi
 
 ## Rate Limiting
 
-- **All endpoints**: 100 requests per minute per IP
-- **Configuration**: [src/server.ts](mdc:src/server.ts) via `@fastify/rate-limit`
-- **Redis-based**: Uses Redis for distributed rate limiting
-- **Environment variable**: `RATE_LIMIT_REDIS_URL`
+- **Shared limits** (login, signup, OAuth callback, refresh, `POST /video`, redeem, reports, share links, export, delete, admin): [src/config/rate-limits.ts](mdc:src/config/rate-limits.ts), counted in Postgres (table `rate_limit_hits`) so every instance sees the same count; applied per route with `preHandler: fastify.limit(...)` ([src/plugins/rate-limit.ts](mdc:src/plugins/rate-limit.ts))
+- **All endpoints**: 100 requests per minute per IP, in the memory of each instance ([src/server.ts](mdc:src/server.ts) via `@fastify/rate-limit`): a burst guard, not a limit
+- **Refusal**: 429 `{ message: "Too many requests, retry in <n> <second|minute|hour>[s]", code: "RATE_LIMITED" }` with `Retry-After`
+- **Environment variable**: none (no Redis)
 
 ## Error Handling
 

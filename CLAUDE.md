@@ -33,6 +33,7 @@ src/
 ├── config/
 │   ├── db.config.ts                      # TypeORM PostgreSQL (read/write replicas, pooling)
 │   ├── redis.config.ts                   # Redis/Upstash
+│   ├── rate-limits.ts                    # RATE_LIMITS: every shared limit (rule, subject, max, window, what a failing store means)
 │   ├── aws.config.ts                     # AWS S3 (audio storage)
 │   └── logger.ts                         # Pino logger
 ├── entities/
@@ -41,13 +42,16 @@ src/
 │   ├── CreditTransaction.ts              # amount, type, status, referenceId, referenceType, tokensUsed
 │   ├── VideoProcessingLog.ts             # Processing audit trail
 │   ├── PromoCode.ts                      # code, credits, maxUses, usedCount, expiresAt, isActive
-│   └── PromoCodeRedemption.ts            # promoCodeId, userId, redeemedAt (unique per user+code)
+│   ├── PromoCodeRedemption.ts            # promoCodeId, userId, redeemedAt (unique per user+code)
+│   └── RateLimitHit.ts                   # rate_limit_hits: key (rule + keyed hash), hits, expiresAt
 ├── repositories/                         # TypeORM data access layer
 │   ├── promo-code.repository.ts
 │   └── promo-code-redemption.repository.ts
 ├── lib/
 │   ├── claim-video.ts                    # Conditional UPDATEs that move a video from one stage to the next
 │   ├── fail-video.ts                     # Failure + refund in one transaction
+│   ├── rate-limit.ts                     # The limiter: keys, timeout, rest after a store failure, the text of the wait
+│   ├── rate-limit-store.ts               # The two statements on rate_limit_hits: count a request, delete ended windows
 │   └── secure-compare.ts                 # crypto.timingSafeEqual wrapper (SHA-256 hashed)
 ├── services/
 │   ├── user.service.ts                   # User CRUD, OAuth user creation/update, referral code generation
@@ -79,6 +83,7 @@ src/
 ├── schemas/                              # TypeBox request/response validation
 ├── plugins/
 │   ├── auth.ts                           # JWT verification middleware
+│   ├── rate-limit.ts                     # fastify.limit(...rules): a route's preHandler, after authenticate
 │   └── errorHandler.ts
 └── migrations/
     └── GrowthSystemMigration.ts          # User columns + promo_codes + promo_code_redemptions tables
@@ -114,7 +119,7 @@ src/
 | POST | `/credits/admin/deduct` | X-Admin-Hash | Deduct credits from user |
 | POST | `/credits/admin/promo` | X-Admin-Hash | Create promo code |
 | GET | `/credits/admin/promos` | X-Admin-Hash | List all promo codes |
-| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes, expired sessions, reports older than a year, events older than 29 days, rows of deleted accounts |
+| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes, expired sessions, reports older than a year, events older than 29 days, rows of deleted accounts, ended rate-limit windows |
 | GET | `/internal/cron/restore-credits` | Bearer CRON_SECRET | Restore weekly credit floor (default 100) |
 
 ---
@@ -125,9 +130,25 @@ Access token: 15 minutes, returned on signup/login/refresh. Refresh token: 30 da
 
 OAuth providers: `google`, `discord`, `github`. A sign-in is tied to the browser that started it (`src/lib/oauth-transaction.ts`: signed 10-minute cookie, `state`, PKCE), and an e-mail the provider does not say it confirmed never opens or creates an account.
 
-Admin routes: `X-Admin-Hash` header, compared with `ADMIN_CREDIT_HASH` env var using timing-safe compare (`crypto.timingSafeEqual` + SHA-256). Rate-limited 10 req/15 min per IP.
+Admin routes: `X-Admin-Hash` header, compared with `ADMIN_CREDIT_HASH` env var using timing-safe compare (`crypto.timingSafeEqual` + SHA-256). Rate-limited 10 req/15 min per address, the four routes in one bucket shared by every instance (`admin_ip`); while the rate-limit store fails they answer 503 `RATE_LIMIT_UNAVAILABLE`.
 
-Cron routes: `Authorization: Bearer <CRON_SECRET>` header (Vercel injects automatically). Rate-limited 5 req/5 min per IP.
+Cron routes: `Authorization: Bearer <CRON_SECRET>` header (Vercel injects automatically). 5 req/5 min per IP in the memory of each instance only: a burst guard, not shared.
+
+---
+
+## Rate limiting
+
+Two layers. The limits are the rules of `src/config/rate-limits.ts` (`RATE_LIMITS`, the only place a number lives): login by address (a minute and an hour) and by the e-mail typed, signup, OAuth callback (only when the cookie of a sign-in in progress came), refresh (only when its cookie came) and reports by address; `POST /video`, redeem, share links, export and delete by user id; the four admin routes in one bucket by address. They count in Postgres (`rate_limit_hits`, one atomic upsert per request, the database's clock), so every serverless instance sees the same count. A route asks for its rules with `preHandler: fastify.limit('<rule>', ...)` (`src/plugins/rate-limit.ts`), after body validation and after `authenticate`: a refused request never reaches its handler.
+
+- Refusal: 429 `{ message: 'Too many requests, retry in <n> <second|minute|hour>[s]', code: 'RATE_LIMITED' }` with `Retry-After`. The web reads the wait from the text (CORS hides the header), so `waitText` is a contract. On the OAuth callback it ends as the redirect to `/auth/callback?error=oauth_failed`. The limiter never answers 401.
+- Keys: `<rule>:<32 hex of an HMAC>` with a key derived from `JWT_SECRET`. The table holds no address, e-mail or user id; IPv6 counts by /64.
+- Store failure (1.5 s timeout, then 30 s without calls on that instance): rules with `whenStoreFails: 'refuse'` (redeem, admin) answer 503 `RATE_LIMIT_UNAVAILABLE` with `Retry-After: 30`; the others let the request through. A rest that began with a timeout ends when the abandoned query answers (a database waking up answers late), at most once per 30 s.
+- The statement counts with `clock_timestamp()`, not `now()`: a statement that waited for a row being created would otherwise measure the window from before it existed.
+- Logs: `rate_limited` (`rule`, `userId` when signed in), once per key per window per instance; `rate_limit_store_error` (`reason`, `errorCode`), once per rest. A 429 writes no `unhandled_request_error`.
+- Ended windows are deleted by the daily clean-up (`deleteExpiredRateLimits`).
+- `@fastify/rate-limit` stays only as a burst guard in the memory of each instance: 100/min per address on every route, 5/5 min on the cron routes, 600/min on `GET /shared/:shareId`. It is not a limit: each instance starts at zero.
+- Specs pass a store of their own: `buildServer({ rateLimitStore })` with `__tests__/helpers/memory-rate-limit-store.ts`. Without it the real store fails at once (no database in jest), which means `allow` rules pass and `refuse` rules answer 503. Proved on a local Postgres by `scripts/api-rate-limit-check.ts` in the workspace.
+- `trustProxy` is on only on Vercel, which overwrites `X-Forwarded-For`. Moving the API (T0.21) means deciding that line again.
 
 ---
 
@@ -255,7 +276,7 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 ### ✅ Fixed: No dedicated rate limit on promo code redeem
 **File:** `src/routes/credit.routes.ts` lines ~42–63  
 **Issue:** `POST /credits/redeem` only benefits from the global rate limit (100 req/min per IP). Targeted brute-force of short promo codes is feasible if done from multiple IPs.  
-**Fix:** Added `config: { rateLimit: { max: 5, timeWindow: '1 hour' } }` on the route, keyed by `userId`.
+**Fix:** `redeem_user` in `src/config/rate-limits.ts`: 5 an hour per user id, counted in Postgres after `authenticate` (T0.10). The first fix (`config.rateLimit` with a `keyGenerator`) ran in `onRequest`, before authentication, so it was keyed by address and lived in the memory of one instance.
 
 ### ✅ Fixed: Email format not validated at signup/login
 **File:** `src/server.ts` lines ~7, ~31–32  
@@ -299,5 +320,5 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 - **Payment integration** — wallet "Buy Credits" button links to earn-credits section; no payment processor wired (Stripe, etc.).
 - **Admin UI** — promo code management is API-only (no dashboard).
 - **No WebSocket / real-time push** — video status updates require client polling (`GET /video/:id/status` every 10s).
-- **Tests** — `npx jest` needs no database (12 suites). What only a real Postgres can prove (locks, indexes, deletion) runs from the workspace: `scripts/api-*-check.ts`.
+- **Tests** — `npx jest` needs no database (15 suites). What only a real Postgres can prove (locks, indexes, deletion) runs from the workspace: `scripts/api-*-check.ts`.
 - **GET /video has no pagination** — returns all user videos in one query. Acceptable for typical usage but should add cursor pagination if video counts grow significantly.
