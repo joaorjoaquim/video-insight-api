@@ -13,9 +13,7 @@ import {
   type OAuthProvider,
 } from '../services/oauth.service';
 import { beginOAuth, endOAuth } from '../lib/oauth-transaction';
-import { UserRepository } from '../repositories/user.repository';
-import { grantCreditsInternal } from '../services/credit.service';
-import { TransactionType } from '../entities/CreditTransaction';
+import { welcomeReferred } from '../services/credit.service';
 import {
   issueRefreshToken,
   setRefreshCookie,
@@ -44,15 +42,8 @@ export async function signupController(
       try {
         const referrer = await findUserByReferralCode(referralCode);
         if (referrer && referrer.id !== user.id) {
-          await UserRepository.update(user.id as number, { referredByCode: referralCode });
-          await grantCreditsInternal(
-            user.id as number,
-            10,
-            'Referral signup bonus',
-            'referral_signup',
-            undefined,
-            TransactionType.REFERRAL_REWARD
-          );
+          const balance = await welcomeReferred(user.id as number, referralCode);
+          if (balance !== null) user.credits = balance;
           request.log.info(
             { userId: user.id, referredByCode: referralCode },
             'referral_signup_bonus_granted'

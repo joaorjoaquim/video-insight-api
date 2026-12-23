@@ -1,10 +1,8 @@
 import { WriteDataSource } from '../config/db.config';
 import { PromoCodeRepository } from '../repositories/promo-code.repository';
-import { PromoCodeRedemptionRepository } from '../repositories/promo-code-redemption.repository';
 import { PromoCodeEntity } from '../entities/PromoCode';
-import { PromoCodeRedemptionEntity } from '../entities/PromoCodeRedemption';
-import { grantCreditsInternal } from './credit.service';
-import { UserRepository } from '../repositories/user.repository';
+import { TransactionType } from '../entities/CreditTransaction';
+import { addCredits } from '../lib/ledger';
 import logger from '../config/logger';
 
 export interface CreatePromoCodeInput {
@@ -53,81 +51,67 @@ export async function listPromoCodes(): Promise<{ promoCodes: PromoCodeEntity[];
   return { promoCodes, total };
 }
 
+/** All or nothing. The code's row is locked first, so what is checked here is still true at the commit. */
 export async function redeemPromoCode(userId: number, rawCode: string): Promise<RedeemResult> {
   const code = rawCode.trim().toUpperCase();
 
-  const promo = await PromoCodeRepository.findOne({ where: { code } });
+  const result = await WriteDataSource.transaction(async (manager): Promise<RedeemResult> => {
+    const [promo] = await manager.query(
+      `SELECT id, credits, "isActive", "expiresAt", "maxUses", "usedCount"
+         FROM promo_codes WHERE code = $1 FOR UPDATE`,
+      [code]
+    );
+    const refuse = (reason: string, statusCode: number, message: string): RedeemResult => {
+      logger.warn({ userId, code, promoId: promo?.id }, `promo_redeem_${reason}`);
+      return { success: false, message, statusCode };
+    };
 
-  if (!promo) {
-    logger.warn({ userId, code }, 'promo_redeem_not_found');
-    return { success: false, message: 'Promo code not found or invalid', statusCode: 400 };
-  }
+    if (!promo) return refuse('not_found', 400, 'Promo code not found or invalid');
 
-  if (!promo.isActive) {
-    logger.warn({ userId, code, promoId: promo.id }, 'promo_redeem_inactive');
-    return { success: false, message: 'Promo code is no longer active', statusCode: 400 };
-  }
+    const [mine] = await manager.query(
+      'SELECT 1 FROM promo_code_redemptions WHERE "userId" = $1 AND "promoCodeId" = $2',
+      [userId, promo.id]
+    );
+    if (mine) return refuse('already_used', 409, 'You have already redeemed this promo code');
+    if (!promo.isActive) return refuse('inactive', 400, 'Promo code is no longer active');
+    if (promo.expiresAt && promo.expiresAt < new Date()) {
+      return refuse('expired', 400, 'Promo code has expired');
+    }
+    if (promo.maxUses !== null && promo.usedCount >= promo.maxUses) {
+      return refuse('exhausted', 400, 'Promo code has reached its usage limit');
+    }
 
-  if (promo.expiresAt && promo.expiresAt < new Date()) {
-    logger.warn({ userId, code, promoId: promo.id }, 'promo_redeem_expired');
-    return { success: false, message: 'Promo code has expired', statusCode: 400 };
-  }
-
-  if (promo.maxUses !== null && promo.usedCount >= promo.maxUses) {
-    logger.warn({ userId, code, promoId: promo.id }, 'promo_redeem_exhausted');
-    return { success: false, message: 'Promo code has reached its usage limit', statusCode: 400 };
-  }
-
-  const existingRedemption = await PromoCodeRedemptionRepository.findOne({
-    where: { userId, promoCodeId: promo.id },
-  });
-
-  if (existingRedemption) {
-    logger.warn({ userId, code, promoId: promo.id }, 'promo_redeem_already_used');
-    return { success: false, message: 'You have already redeemed this promo code', statusCode: 409 };
-  }
-
-  const queryRunner = WriteDataSource.createQueryRunner();
-  await queryRunner.connect();
-  await queryRunner.startTransaction();
-
-  try {
-    const redemption = queryRunner.manager.create(PromoCodeRedemptionEntity, {
+    await manager.query(
+      'INSERT INTO promo_code_redemptions ("userId", "promoCodeId") VALUES ($1, $2)',
+      [userId, promo.id]
+    );
+    await manager.query(
+      'UPDATE promo_codes SET "usedCount" = "usedCount" + 1 WHERE id = $1',
+      [promo.id]
+    );
+    const balance = await addCredits(manager, {
       userId,
-      promoCodeId: promo.id,
+      amount: promo.credits,
+      type: TransactionType.ADMIN_GRANT,
+      description: `Promo code: ${code}`,
+      referenceType: 'promo_code',
+      referenceId: code,
     });
-    await queryRunner.manager.save(redemption);
+    // The account was deleted meanwhile. Throwing gives the code its use back.
+    if (balance === null) throw new Error('promo_redeem_user_gone');
 
-    await queryRunner.manager.increment(PromoCodeEntity, { id: promo.id }, 'usedCount', 1);
-
-    await queryRunner.commitTransaction();
-  } catch (err) {
-    await queryRunner.rollbackTransaction();
-    logger.error({ err, userId, code }, 'promo_redeem_transaction_failed');
-    throw err;
-  } finally {
-    await queryRunner.release();
+    return {
+      success: true,
+      credits: balance,
+      coinsAdded: promo.credits,
+      message: `Promo code redeemed successfully! You received ${promo.credits} credits.`,
+      statusCode: 200,
+    };
+  });
+  if (result.success) {
+    logger.info({ userId, code, credits: result.coinsAdded }, 'promo_redeem_success');
   }
-
-  await grantCreditsInternal(
-    userId,
-    promo.credits,
-    `Promo code: ${code}`,
-    'promo_code',
-    code
-  );
-
-  const user = await UserRepository.findOne({ where: { id: userId } });
-
-  logger.info({ userId, code, promoId: promo.id, credits: promo.credits }, 'promo_redeem_success');
-
-  return {
-    success: true,
-    credits: user?.credits ?? 0,
-    coinsAdded: promo.credits,
-    message: `Promo code redeemed successfully! You received ${promo.credits} credits.`,
-    statusCode: 200,
-  };
+  return result;
 }
 
 export async function expirePromoCodes(): Promise<number> {

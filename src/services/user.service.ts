@@ -76,11 +76,17 @@ export async function createOrUpdateOAuthUser(
 
   const savedUser = await connectionSource.transaction(async (manager) => {
     if (user.id) {
-      const [stillHere] = await manager.query(
-        'SELECT 1 FROM users WHERE id = $1 FOR UPDATE',
+      // `save` writes every column that differs from the row, and these may have moved since it was read above.
+      const [current] = await manager.query(
+        `SELECT credits, "referredByCode", "referralRewardGranted", "referralCreditsEarned"
+           FROM users WHERE id = $1 FOR UPDATE`,
         [user.id]
       );
-      if (!stillHere) return null;
+      if (!current) return null;
+      user.credits = current.credits;
+      user.referredByCode = current.referredByCode;
+      user.referralRewardGranted = current.referralRewardGranted;
+      user.referralCreditsEarned = current.referralCreditsEarned;
     }
     if (hadPassword) {
       await revokeAllForUser(manager, user.id);

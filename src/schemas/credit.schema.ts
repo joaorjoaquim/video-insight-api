@@ -34,7 +34,7 @@ export const GetCreditsResponseSchema = Type.Object({
 
 export const AdminCreditRequestSchema = Type.Object({
   userId: Type.Integer({ example: 5, minimum: 1 }),
-  amount: Type.Number({ example: 10, minimum: 1 }),
+  amount: Type.Integer({ example: 10, minimum: 1 }),
   description: Type.String({ example: 'Admin credit grant' }),
 }, { additionalProperties: false });
 

@@ -1,11 +1,7 @@
 import { connectionSource } from '../config/db.config';
-import {
-  CreditTransactionEntity,
-  TransactionStatus,
-  TransactionType,
-} from '../entities/CreditTransaction';
-import { UserEntity } from '../entities/User';
+import { CreditTransactionEntity } from '../entities/CreditTransaction';
 import { VideoEntity } from '../entities/Video';
+import { refundVideoCredits } from './ledger';
 import { logVideoEvent } from './log-video-event';
 import type { FailVideoOptions, VideoPipelineContext } from './video-types';
 
@@ -52,17 +48,15 @@ export async function failVideo(
     if (!submission) return true;
 
     const amount = Math.abs(submission.amount);
-    await manager.insert(CreditTransactionEntity, {
-      userId: ctx.userId,
-      amount,
-      type: TransactionType.REFUND,
-      status: TransactionStatus.COMPLETED,
-      description: `Refund: ${message}`,
-      referenceId: ctx.videoId.toString(),
-      referenceType: `${stage}_refund`,
-      videoId: ctx.videoId,
-    });
-    await manager.increment(UserEntity, { id: ctx.userId }, 'credits', amount);
+    if (amount > 0) {
+      await refundVideoCredits(manager, {
+        userId: ctx.userId,
+        videoId: ctx.videoId,
+        amount,
+        description: `Refund: ${message}`,
+        referenceType: `${stage}_refund`,
+      });
+    }
     return true;
   });
 

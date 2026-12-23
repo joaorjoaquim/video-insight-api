@@ -107,7 +107,7 @@ export async function createVideoWithCredits(
         amount: -VIDEO_PRICE,
         type: TransactionType.SPEND,
         status: TransactionStatus.COMPLETED,
-        description: 'Video submission (estimated)',
+        description: 'Video submission',
         referenceId: video.id.toString(),
         referenceType: 'video_submission_estimated',
         videoId: video.id,

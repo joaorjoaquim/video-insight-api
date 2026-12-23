@@ -45,22 +45,22 @@ src/
 │   ├── PromoCodeRedemption.ts            # promoCodeId, userId, redeemedAt (unique per user+code)
 │   └── RateLimitHit.ts                   # rate_limit_hits: key (rule + keyed hash), hits, expiresAt
 ├── repositories/                         # TypeORM data access layer
-│   ├── promo-code.repository.ts
-│   └── promo-code-redemption.repository.ts
+│   └── promo-code.repository.ts
 ├── lib/
 │   ├── claim-video.ts                    # Conditional UPDATEs that move a video from one stage to the next
 │   ├── fail-video.ts                     # Failure + refund in one transaction
+│   ├── ledger.ts                         # The only statements that move a balance: each writes its ledger row too
 │   ├── rate-limit.ts                     # The limiter: keys, timeout, rest after a store failure, the text of the wait
 │   ├── rate-limit-store.ts               # The two statements on rate_limit_hits: count a request, delete ended windows
 │   └── secure-compare.ts                 # crypto.timingSafeEqual wrapper (SHA-256 hashed)
 ├── services/
 │   ├── user.service.ts                   # User CRUD, OAuth user creation/update, referral code generation
-│   ├── credit.service.ts                 # grantCredits (admin), grantCreditsInternal, deduct, history
+│   ├── credit.service.ts                 # Admin grant/deduct, the two referral payments, history
 │   ├── oauth.service.ts                  # Google + Discord + GitHub OAuth flows
 │   ├── video.service.ts                  # Re-exports of the video modules for the controllers
 │   ├── submission.service.ts             # Charge + create a video in one transaction, limits per user
 │   ├── video-read.service.ts             # Light reads for the list and the status, progress of a video
-│   ├── video-pipeline.service.ts         # Step A (transcript), step B (analysis), job polling, reaper, referral trigger
+│   ├── video-pipeline.service.ts         # Step A (transcript), step B (analysis), job polling, reaper
 │   ├── transcript-providers/             # gemini, supadata, videodowncut (flag), daily cap, YouTube URL parsing
 │   ├── analysis/                         # Transcript → summary, parts and points with evidence (prompts, models, quotes)
 │   ├── promo.service.ts                  # Promo code redemption (DB transaction), admin create/list
@@ -168,7 +168,7 @@ Rules that keep it correct:
 - A submission runs under an advisory lock per user: debit, video and ledger row commit together, the same link in progress is returned instead of charged again, and at most 3 videos run at a time.
 - The function runs in `gru1`, next to the database (`vercel.json`). `Server-Timing` on every answer is the time spent in the API.
 - Only `lib/claim-video.ts` and `lib/fail-video.ts` move a video between stages. Each is a conditional UPDATE; whoever gets `false` stops. Nothing else writes `status` or `lastStage`.
-- `failVideo` refunds inside the same transaction and ignores finished videos. Completion never debits and never changes the ledger amount: the 5 credits of the submission are the price.
+- `failVideo` refunds inside the same transaction, once per video, and ignores finished videos. Completion writes nothing to the ledger: the 5 credits of the submission are the price.
 - A video untouched for 15 min (30 with a queued job) was abandoned by a killed function; the next poll settles it (`reapVideo`).
 - `GEMINI_USER_DAILY_MINUTES` and `GEMINI_DAILY_MINUTES_CAP` are reserved in `video_processing_logs` before any paid call. No stored reservation, no call.
 - A Gemini window refused for overload (HTTP 5xx) is asked for up to 4 times; an answer that may have been billed is repeated at most once. `RECITATION` (the filter that blocks law read aloud) goes again as two halves.
@@ -187,6 +187,10 @@ Rules that keep it correct:
 
 ## Credit System
 
+- **Balances move only through `src/lib/ledger.ts`** (`addCredits`, `takeCredits`, `refundVideoCredits`): one SQL statement moves the balance and writes the row. Never read a balance and write a number computed from it, and never `save` a user read earlier. The submission keeps its own conditional debit in its transaction. `__tests__/ledger.test.ts` fails when another file writes either; the races are proved by `scripts/api-credits-check.ts` in the workspace, on a local Postgres.
+- What depends on a check (a code's uses, the weekly floor, the referral flag) locks the row it checks, in the transaction that pays.
+- Ledger rows are never edited or deleted, except when an account is deleted. `referenceType` is a contract: the web labels the row by it. Balance = 100 + the sum of the person's rows.
+- One refund per video: a partial unique index, created by hand in production (`scripts/db-ledger-index.mjs` in the workspace) and declared in the entity with `synchronize: false`.
 - Default credits on signup: 100
 - Weekly restore floor: `WEEKLY_CREDIT_FLOOR` env var (default 100) — users below floor get topped up, users above are untouched
 - Credit cost: 5 per video, debited at submission, refunded on failure
@@ -218,7 +222,7 @@ referralCreditsEarned: number    // running total of credits earned from referra
 
 ## Promo Codes
 
-Redemption uses a DB transaction (QueryRunner) to atomically create the redemption record and increment `usedCount`, preventing race-condition double-spend.
+Redemption is one transaction that locks the code's row first: the checks, the redemption record, `usedCount` and the credits commit together or not at all. "Already redeemed" (409) is asked before inactive, expired and used up (400).
 
 Expiry is checked at redemption time (real-time) AND via daily cron that marks `isActive = false`.
 
@@ -270,8 +274,8 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 
 ### ✅ Fixed: Referral transactions use `ADMIN_GRANT` type
 **File:** `src/services/video-pipeline.service.ts` lines ~513–545  
-**Issue:** Referral rewards are credited via `grantCreditsInternal()` with `type: ADMIN_GRANT`, making them indistinguishable from admin manual grants in the transaction ledger.  
-**Fix:** Added `REFERRAL_REWARD = 'referral_reward'` to the `TransactionType` enum in `CreditTransaction.ts`. Updated `grantCreditsInternal()` in `credit.service.ts` to accept an optional `type` parameter with default value `ADMIN_GRANT` for backward compatibility. Updated both `triggerReferralRewardIfEligible()` in `video-pipeline.service.ts` (line ~543) and the signup referral bonus in `auth.controller.ts` (line ~45) to pass `TransactionType.REFERRAL_REWARD` when granting referral credits.
+**Issue:** Referral rewards were credited with `type: ADMIN_GRANT`, making them indistinguishable from admin manual grants in the transaction ledger.  
+**Fix:** Added `REFERRAL_REWARD = 'referral_reward'` to the `TransactionType` enum in `CreditTransaction.ts`. Both referral payments (now welcomeReferred and rewardReferrer in credit.service.ts) use it.
 
 ### ✅ Fixed: No dedicated rate limit on promo code redeem
 **File:** `src/routes/credit.routes.ts` lines ~42–63  
@@ -320,5 +324,5 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 - **Payment integration** — wallet "Buy Credits" button links to earn-credits section; no payment processor wired (Stripe, etc.).
 - **Admin UI** — promo code management is API-only (no dashboard).
 - **No WebSocket / real-time push** — video status updates require client polling (`GET /video/:id/status` every 10s).
-- **Tests** — `npx jest` needs no database (15 suites). What only a real Postgres can prove (locks, indexes, deletion) runs from the workspace: `scripts/api-*-check.ts`.
+- **Tests** — `npx jest` needs no database (17 suites). What only a real Postgres can prove (locks, indexes, deletion) runs from the workspace: `scripts/api-*-check.ts`.
 - **GET /video has no pagination** — returns all user videos in one query. Acceptable for typical usage but should add cursor pagination if video counts grow significantly.

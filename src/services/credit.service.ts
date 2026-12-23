@@ -1,13 +1,14 @@
+import { connectionSource } from '../config/db.config';
 import { CreditTransactionRepository } from '../repositories/credit-transaction.repository';
 import { UserRepository } from '../repositories/user.repository';
+import { VideoRepository } from '../repositories/video.repository';
 import {
-  CreditTransactionEntity,
   TransactionType,
   TransactionStatus,
 } from '../entities/CreditTransaction';
 import { UserEntity } from '../entities/User';
-import { VideoEntity } from '../entities/Video';
 import logger from '../config/logger';
+import { addCredits, takeCredits } from '../lib/ledger';
 import { secureCompare } from '../lib/secure-compare';
 
 // Enhanced transaction interface with video information
@@ -31,15 +32,6 @@ export interface TransactionWithVideoInfo {
   } | null;
 }
 
-export interface CreditRefundRequest {
-  userId: number;
-  amount: number;
-  description: string;
-  referenceId?: string;
-  referenceType?: string;
-  videoId?: number; // Add videoId to the request
-}
-
 export interface AdminCreditRequest {
   userId: number;
   amount: number;
@@ -55,39 +47,69 @@ export async function getUserCredits(userId: number): Promise<number> {
   return user?.credits || 0;
 }
 
-export async function grantCreditsInternal(
+/** What somebody invited gets at signup. The balance after, or null when the account is already gone. */
+export async function welcomeReferred(
   userId: number,
-  amount: number,
-  description: string,
-  referenceType?: string,
-  referenceId?: string,
-  type: TransactionType = TransactionType.ADMIN_GRANT
-): Promise<boolean> {
-  const user = await UserRepository.findOne({ where: { id: userId } });
-  if (!user) {
-    logger.warn({ userId }, 'grant_credits_internal_user_not_found');
+  referralCode: string
+): Promise<number | null> {
+  return connectionSource.transaction(async (manager) => {
+    await manager.update(UserEntity, userId, { referredByCode: referralCode });
+    return addCredits(manager, {
+      userId,
+      amount: 10,
+      type: TransactionType.REFERRAL_REWARD,
+      description: 'Referral signup bonus',
+      referenceType: 'referral_signup',
+    });
+  });
+}
+
+/**
+ * Pays whoever invited this person, once, when their first video completes. Never throws: the video is done either way.
+ */
+export async function rewardReferrer(refereeId: number): Promise<boolean> {
+  try {
+    const referee = await UserRepository.findOne({ where: { id: refereeId } });
+    if (!referee?.referredByCode || referee.referralRewardGranted) return false;
+
+    const completed = await VideoRepository.count({
+      where: { userId: refereeId, status: 'completed' },
+    });
+    if (completed !== 1) return false;
+
+    return await connectionSource.transaction(async (manager) => {
+      const [referrer] = await manager.query(
+        'SELECT id FROM users WHERE "referralCode" = $1 FOR UPDATE',
+        [referee.referredByCode]
+      );
+      if (!referrer) return false;
+
+      // The flag is claimed in the transaction that pays, so only one caller gets past it.
+      const [claimed] = await manager.query(
+        `UPDATE users SET "referralRewardGranted" = true
+          WHERE id = $1 AND "referredByCode" = $2 AND "referralRewardGranted" = false RETURNING id`,
+        [refereeId, referee.referredByCode]
+      );
+      if (!claimed.length) return false;
+
+      await addCredits(manager, {
+        userId: referrer.id,
+        amount: 5,
+        type: TransactionType.REFERRAL_REWARD,
+        description: 'Referral reward',
+        referenceType: 'referral_reward',
+        referenceId: String(refereeId),
+      });
+      await manager.query(
+        'UPDATE users SET "referralCreditsEarned" = "referralCreditsEarned" + 5 WHERE id = $1',
+        [referrer.id]
+      );
+      return true;
+    });
+  } catch (err) {
+    logger.error({ err, userId: refereeId }, 'referral_reward_trigger_error');
     return false;
   }
-
-  const transaction = CreditTransactionRepository.create({
-    userId,
-    amount,
-    type,
-    status: TransactionStatus.COMPLETED,
-    description,
-    referenceType: referenceType || 'system',
-    referenceId,
-  });
-
-  await CreditTransactionRepository.save(transaction);
-  await UserRepository.update(userId, { credits: user.credits + amount });
-
-  logger.info(
-    { userId, amount, description, creditsBefore: user.credits, creditsAfter: user.credits + amount },
-    'grant_credits_internal_completed'
-  );
-
-  return true;
 }
 
 export async function getUserTransactionHistory(
@@ -153,37 +175,6 @@ export async function getUserTransactionHistory(
   };
 }
 
-export async function refundCredits(
-  request: CreditRefundRequest
-): Promise<boolean> {
-  const { userId, amount, description, referenceId, referenceType, videoId } =
-    request;
-
-  // Create refund transaction with video relation
-  const transaction = CreditTransactionRepository.create({
-    userId,
-    amount: amount, // Positive for refund
-    type: TransactionType.REFUND,
-    status: TransactionStatus.COMPLETED,
-    description,
-    referenceId,
-    referenceType,
-    videoId, // Add videoId to the transaction
-  });
-
-  await CreditTransactionRepository.save(transaction);
-
-  // Update user credits
-  const user = await UserRepository.findOne({ where: { id: userId } });
-  if (user) {
-    await UserRepository.update(userId, {
-      credits: user.credits + amount,
-    });
-  }
-
-  return true;
-}
-
 export async function grantCredits(
   request: AdminCreditRequest,
   adminHash: string
@@ -196,22 +187,16 @@ export async function grantCredits(
     return { success: false, message: 'Invalid admin hash' };
   }
 
-  const user = await UserRepository.findOne({ where: { id: userId } });
-  if (!user) {
-    return { success: false, message: 'User not found' };
-  }
-
-  const transaction = CreditTransactionRepository.create({
+  const balance = await addCredits(connectionSource.manager, {
     userId,
     amount,
     type: TransactionType.ADMIN_GRANT,
-    status: TransactionStatus.COMPLETED,
     description,
     referenceType: 'admin_action',
   });
-
-  await CreditTransactionRepository.save(transaction);
-  await UserRepository.update(userId, { credits: user.credits + amount });
+  if (balance === null) {
+    return { success: false, message: 'User not found' };
+  }
 
   return {
     success: true,
@@ -231,26 +216,24 @@ export async function deductCredits(
     return { success: false, message: 'Invalid admin hash' };
   }
 
-  const user = await UserRepository.findOne({ where: { id: userId } });
+  const user = await UserRepository.findOne({
+    select: { id: true },
+    where: { id: userId },
+  });
   if (!user) {
     return { success: false, message: 'User not found' };
   }
 
-  if (user.credits < amount) {
-    return { success: false, message: 'User does not have enough credits' };
-  }
-
-  const transaction = CreditTransactionRepository.create({
+  const balance = await takeCredits(connectionSource.manager, {
     userId,
-    amount: -amount,
+    amount,
     type: TransactionType.ADMIN_DEDUCT,
-    status: TransactionStatus.COMPLETED,
     description,
     referenceType: 'admin_action',
   });
-
-  await CreditTransactionRepository.save(transaction);
-  await UserRepository.update(userId, { credits: user.credits - amount });
+  if (balance === null) {
+    return { success: false, message: 'User does not have enough credits' };
+  }
 
   return {
     success: true,

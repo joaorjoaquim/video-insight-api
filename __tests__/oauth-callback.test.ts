@@ -19,7 +19,10 @@ jest.mock('../src/repositories/user.repository', () => ({
 }));
 jest.mock('../src/config/db.config', () => {
   const manager = {
-    query: jest.fn(async () => [{ found: 1 }]),
+    // The answer of every query here, the locked row of a sign-in included.
+    query: jest.fn(async () => [
+      { credits: 40, referredByCode: null, referralRewardGranted: false, referralCreditsEarned: 0 },
+    ]),
     save: jest.fn(async (user) => ({ id: 9, ...user })),
   };
   return {
@@ -253,6 +256,22 @@ describe('whose account it is', () => {
     request.mockResolvedValueOnce(new Response('{}', { status: 403 }));
     const res = await comeBack('github', { code: 'c', state }, cookie?.value);
     expect(res.headers.location).toBe(`${CALLBACK}?error=oauth_failed`);
+  });
+
+  it('a sign-in saves the balance of the locked row, not the one it read before', async () => {
+    mocked(UserRepository.findOne)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 3, email: 'ana@example.com', credits: 40 });
+    mocked(manager.query).mockImplementation(async (sql: string) => [
+      { credits: sql.includes('FOR UPDATE') ? 35 : 40, referredByCode: 'abc', referralRewardGranted: true, referralCreditsEarned: 5 },
+    ]);
+    await signIn('google', GOOGLE);
+    expect(manager.save).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 3, credits: 35, referredByCode: 'abc', referralRewardGranted: true, referralCreditsEarned: 5 })
+    );
+    mocked(manager.query).mockImplementation(async () => [
+      { credits: 40, referredByCode: null, referralRewardGranted: false, referralCreditsEarned: 0 },
+    ]);
   });
 
   it('a confirmed e-mail joins its account, and a new one starts with 100 credits', async () => {

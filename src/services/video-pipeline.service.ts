@@ -1,14 +1,11 @@
 import { VideoRepository } from '../repositories/video.repository';
-import { UserRepository } from '../repositories/user.repository';
 import { VideoEntity } from '../entities/Video';
-import { CreditTransactionRepository } from '../repositories/credit-transaction.repository';
-import { TransactionType } from '../entities/CreditTransaction';
 import {
   maxVideoMinutes,
   userDailyAnalyses,
   userDailyMinutes,
 } from '../config/pipeline-limits';
-import { grantCreditsInternal } from './credit.service';
+import { rewardReferrer } from './credit.service';
 import {
   claimForAnalysis,
   claimForTranscription,
@@ -294,7 +291,6 @@ async function reuseVideo(
           },
         },
       },
-      { description: 'Video analysis (already processed)', tokensUsed: null },
       'video_reused'
     );
     return true;
@@ -533,7 +529,6 @@ async function completeWithTranscript(
       },
       tokensUsed,
     },
-    { description: `AI video analysis (${tokensUsed} tokens)`, tokensUsed },
     'video_processing_completed',
     {
       tokensUsed,
@@ -552,39 +547,20 @@ async function failAnalysis(ctx: VideoPipelineContext): Promise<void> {
   });
 }
 
+/** The debit of the submission is the price, and it is never edited: finishing a video writes nothing to the ledger. */
 async function finishVideo(
   ctx: VideoPipelineContext,
   values: Partial<VideoEntity>,
-  ledger: { description: string; tokensUsed: number | null },
   msg: string,
   outputSummary?: Record<string, unknown>
 ): Promise<void> {
-  const submission = await CreditTransactionRepository.findOne({
-    where: {
-      userId: ctx.userId,
-      referenceId: ctx.videoId.toString(),
-      referenceType: 'video_submission_estimated',
-    },
-    order: { createdAt: 'DESC' },
-  });
-
   const completed = await completeVideo(ctx.videoId, {
     ...values,
-    ...(submission && { creditsCost: Math.abs(submission.amount) }),
     failureStage: null,
     failureCode: null,
     errorMessage: null,
   });
   if (!completed) return;
-
-  // The credits debited at submission are the price. Changing the amount here would leave the ledger out of step with
-  // the balance, which only ever lost the submission's debit.
-  if (submission) {
-    await CreditTransactionRepository.update(submission.id, {
-      ...ledger,
-      referenceType: 'video_ai_processing',
-    });
-  }
 
   await logVideoEvent({
     ctx,
@@ -594,42 +570,7 @@ async function finishVideo(
     outputSummary,
   });
 
-  await triggerReferralRewardIfEligible(ctx.userId);
-}
-
-async function triggerReferralRewardIfEligible(userId: number): Promise<void> {
-  try {
-    const user = await UserRepository.findOne({ where: { id: userId } });
-    if (!user || !user.referredByCode || user.referralRewardGranted) return;
-
-    const completedCount = await VideoRepository.count({
-      where: { userId, status: 'completed' },
-    });
-
-    if (completedCount !== 1) return;
-
-    const referrer = await UserRepository.findOne({ where: { referralCode: user.referredByCode } });
-    if (!referrer) return;
-
-    await grantCreditsInternal(
-      referrer.id,
-      5,
-      'Referral reward',
-      'referral_reward',
-      String(userId),
-      TransactionType.REFERRAL_REWARD
-    );
-
-    await UserRepository.update(referrer.id, {
-      referralCreditsEarned: referrer.referralCreditsEarned + 5,
-    });
-
-    await UserRepository.update(userId, { referralRewardGranted: true });
-  } catch (err) {
-    // Referral reward is non-critical — log but don't fail the video completion
-    const { default: log } = await import('../config/logger');
-    log.error({ err, userId }, 'referral_reward_trigger_error');
-  }
+  await rewardReferrer(ctx.userId);
 }
 
 export async function getVideosByUserId(

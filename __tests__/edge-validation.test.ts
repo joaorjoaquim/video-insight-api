@@ -68,13 +68,14 @@ describe('request bodies', () => {
     expect(dbHook).not.toHaveBeenCalled();
   });
 
-  it('admin grant and deduct need a positive integer userId', async () => {
+  it('admin grant and deduct need a positive integer userId and a whole amount', async () => {
     dbHook.mockClear();
     for (const url of ['/credits/admin/grant', '/credits/admin/deduct']) {
       const post = (payload: object) => app.inject({ method: 'POST', url, payload });
       expect((await post({ amount: 5, description: 'abc' })).json()).toEqual({ message: "body must have required property 'userId'" });
       expect((await post({ userId: 0, amount: 5, description: 'abc' })).json()).toEqual({ message: 'body/userId must be >= 1' });
       expect((await post({ userId: 1.5, amount: 5, description: 'abc' })).json()).toEqual({ message: 'body/userId must be integer' });
+      expect((await post({ userId: 1, amount: 2.5, description: 'abc' })).json()).toEqual({ message: 'body/amount must be integer' });
     }
     expect(dbHook).not.toHaveBeenCalled();
   });

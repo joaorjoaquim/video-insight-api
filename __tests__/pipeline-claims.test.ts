@@ -24,14 +24,11 @@ jest.mock('../src/repositories/video.repository', () => ({
     createQueryBuilder: jest.fn(),
   },
 }));
-jest.mock('../src/repositories/user.repository', () => ({
-  UserRepository: { findOne: jest.fn(async () => null), update: jest.fn() },
-}));
-jest.mock('../src/repositories/credit-transaction.repository', () => ({
-  CreditTransactionRepository: { findOne: jest.fn(), update: jest.fn() },
-}));
 jest.mock('../src/services/credit.service', () => ({
-  grantCreditsInternal: jest.fn(),
+  rewardReferrer: jest.fn(),
+}));
+jest.mock('../src/lib/ledger', () => ({
+  refundVideoCredits: jest.fn(async () => 100),
 }));
 jest.mock('../src/lib/claim-video', () => ({
   claimForTranscription: jest.fn(),
@@ -61,9 +58,10 @@ jest.mock('../src/services/transcript-providers', () => ({
 import { PROMPT_VERSION } from '../src/services/analysis/prompts';
 import { connectionSource } from '../src/config/db.config';
 import { VideoRepository } from '../src/repositories/video.repository';
-import { CreditTransactionRepository } from '../src/repositories/credit-transaction.repository';
 import { logVideoEvent } from '../src/lib/log-video-event';
 import { failVideo } from '../src/lib/fail-video';
+import { refundVideoCredits } from '../src/lib/ledger';
+import { rewardReferrer } from '../src/services/credit.service';
 import * as claims from '../src/lib/claim-video';
 import * as providers from '../src/services/transcript-providers';
 import {
@@ -96,27 +94,22 @@ const video = (overrides: Record<string, unknown> = {}) => ({
 });
 
 /** A transaction whose UPDATE affects `affected` rows; returns what was written and whether it committed. */
-function ledger(affected: number, { refundFails = false } = {}) {
+function ledger(affected: number, { refundFails = false, debit = -5 } = {}) {
   const update: Record<string, jest.Mock> = {};
   for (const step of ['update', 'set', 'where', 'andWhere']) {
     update[step] = jest.fn(() => update);
   }
   update.execute = jest.fn(async () => ({ affected }));
-  const state = {
-    update,
-    committed: false,
-    insert: jest.fn(async () => {}),
-    increment: jest.fn(async () => {
-      if (refundFails) throw new Error('connection lost');
-    }),
-  };
+  mocked(refundVideoCredits).mockImplementation(async () => {
+    if (refundFails) throw new Error('connection lost');
+    return 100;
+  });
+  const state = { update, committed: false };
   mocked(connectionSource.transaction).mockImplementation(
     async (run: (manager: unknown) => Promise<unknown>) => {
       const result = await run({
         createQueryBuilder: () => update,
-        findOne: async () => ({ id: 9, amount: -5 }),
-        insert: state.insert,
-        increment: state.increment,
+        findOne: async () => ({ id: 9, amount: debit }),
       });
       state.committed = true;
       return result;
@@ -224,10 +217,6 @@ describe('step A', () => {
     mocked(VideoRepository.findOne).mockImplementation(async () =>
       video({ dashboard: { meta: { language: 'en' } } })
     );
-    mocked(CreditTransactionRepository.findOne).mockResolvedValue({
-      id: 9,
-      amount: -5,
-    });
     await startVideoDownload(1);
 
     const conditions = query.andWhere.mock.calls.map(([sql]) => sql).join(' ');
@@ -246,17 +235,11 @@ describe('step A', () => {
       1,
       expect.objectContaining({
         tokensUsed: 900,
-        creditsCost: 5,
         dashboard: expect.objectContaining({
           meta: { correlationId: 'vid_test', insightsStatus: 'complete' },
         }),
       })
     );
-    expect(CreditTransactionRepository.update).toHaveBeenCalledWith(9, {
-      description: 'Video analysis (already processed)',
-      referenceType: 'video_ai_processing',
-      tokensUsed: null,
-    });
     expect(providers.estimateDuration).not.toHaveBeenCalled();
     expect(providers.reserveDailyMinutes).not.toHaveBeenCalled();
   });
@@ -411,7 +394,7 @@ describe('step A', () => {
     expect(state.update.set.mock.calls[0][0].errorMessage).toBe(
       'Processing failed'
     );
-    expect(state.insert).toHaveBeenCalledTimes(1);
+    expect(refundVideoCredits).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -425,23 +408,29 @@ describe('failVideo', () => {
   it('refunds once through the same transaction', async () => {
     const state = ledger(1);
     expect(await failVideo(ctx, options)).toBe(true);
-    expect(state.insert).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ amount: 5, type: 'refund', videoId: 1 })
-    );
-    expect(state.increment).toHaveBeenCalledWith(
-      expect.anything(),
-      { id: 7 },
-      'credits',
-      5
-    );
+    expect(state.committed).toBe(true);
+    expect(refundVideoCredits).toHaveBeenCalledTimes(1);
+    expect(refundVideoCredits).toHaveBeenCalledWith(expect.anything(), {
+      userId: 7,
+      videoId: 1,
+      amount: 5,
+      description: 'Refund: x',
+      referenceType: 'transcribe_refund',
+    });
+  });
+
+  it('fails a video that was charged nothing, with nothing to give back', async () => {
+    const state = ledger(1, { debit: 0 });
+    expect(await failVideo(ctx, options)).toBe(true);
+    expect(state.committed).toBe(true);
+    expect(refundVideoCredits).not.toHaveBeenCalled();
   });
 
   it('writes no refund and no log for a finished video', async () => {
     const state = ledger(0);
     expect(await failVideo(ctx, options)).toBe(false);
-    expect(state.insert).not.toHaveBeenCalled();
-    expect(state.increment).not.toHaveBeenCalled();
+    expect(state.committed).toBe(true);
+    expect(refundVideoCredits).not.toHaveBeenCalled();
     expect(logVideoEvent).not.toHaveBeenCalled();
   });
 
@@ -480,12 +469,8 @@ describe('step B and the reaper', () => {
     expect(claims.completeVideo).not.toHaveBeenCalled();
   });
 
-  it('completes with the analysis, its version and language, and never changes the ledger amount', async () => {
+  it('completes with the analysis, its version and language', async () => {
     analyzing();
-    mocked(CreditTransactionRepository.findOne).mockResolvedValue({
-      id: 9,
-      amount: -5,
-    });
     await startAnalysis(1);
 
     expect(analyzeTranscript).toHaveBeenCalledWith(
@@ -499,7 +484,6 @@ describe('step B and the reaper', () => {
     expect(claims.completeVideo).toHaveBeenCalledWith(
       1,
       expect.objectContaining({
-        creditsCost: 5,
         tokensUsed: 900,
         dashboard: {
           summary: { text: 'Resumo' },
@@ -515,15 +499,18 @@ describe('step B and the reaper', () => {
         },
       })
     );
-    const [, values] = mocked(CreditTransactionRepository.update).mock.calls[0];
-    expect(values).not.toHaveProperty('amount');
   });
 
-  it('leaves the ledger alone when the video was finished by someone else', async () => {
+  // That it writes nothing to the ledger is held by the single-writer case of ledger.test.ts.
+  it.each([
+    [true, 1],
+    [false, 0],
+  ])('completed by this request: %s, so the invitation is settled %i times', async (completed, calls) => {
     analyzing();
-    mocked(claims.completeVideo).mockResolvedValue(false);
+    mocked(claims.completeVideo).mockResolvedValue(completed);
     await startAnalysis(1);
-    expect(CreditTransactionRepository.update).not.toHaveBeenCalled();
+    expect(mocked(claims.completeVideo).mock.calls[0][1]).not.toHaveProperty('creditsCost');
+    expect(rewardReferrer).toHaveBeenCalledTimes(calls);
   });
 
   it('marks an analysis with a part missing, so nobody else gets it', async () => {
@@ -549,7 +536,7 @@ describe('step B and the reaper', () => {
     const state = ledger(1);
     await startAnalysis(1);
     expect(failureCode(state)).toEqual([code]);
-    expect(state.increment).toHaveBeenCalledTimes(1);
+    expect(refundVideoCredits).toHaveBeenCalledTimes(1);
     expect(analyzeTranscript).toHaveBeenCalledTimes(asked);
     expect(claims.completeVideo).not.toHaveBeenCalled();
     // The states this happens in are the ones `onlyIfWaiting` leaves out.
@@ -584,7 +571,7 @@ describe('queued jobs', () => {
     expect(state.update.andWhere).toHaveBeenCalledWith(
       expect.stringContaining(`NOT IN ('transcribed', 'ai', 'reaped')`)
     );
-    expect(state.insert).not.toHaveBeenCalled();
+    expect(refundVideoCredits).not.toHaveBeenCalled();
   });
 
   it.each([

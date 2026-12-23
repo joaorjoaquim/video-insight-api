@@ -27,6 +27,9 @@ export enum TransactionStatus {
 }
 
 @Index(['userId', 'createdAt'])
+// One refund per video. Created by hand after the deploy, never by `synchronize`: over a video with two refunds the
+// CREATE would fail and take every request down. Declared so that `synchronize` does not drop it.
+@Index('UQ_credit_transactions_refund_video', { synchronize: false })
 @Entity('credit_transactions')
 export class CreditTransactionEntity {
   @PrimaryGeneratedColumn({ type: 'int' })
