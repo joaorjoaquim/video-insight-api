@@ -162,7 +162,10 @@ beforeEach(() => {
     model: 'gemini-3.5-flash-lite',
     complete: true,
   });
-  mocked(providers.geminiTranscript).mockResolvedValue({ segments: [], missing: [] });
+  mocked(providers.geminiTranscript).mockResolvedValue({
+    windows: { segments: [], missing: [] },
+    fault: null,
+  });
   mocked(providers.assembleTranscript).mockReturnValue(transcript);
   mocked(providers.supadataCaptions).mockResolvedValue(null);
 });
@@ -287,7 +290,7 @@ describe('step A', () => {
       provider: 'supadata',
       segments: [{ time: '00:02', text: 'legenda' }],
     };
-    mocked(providers.geminiTranscript).mockResolvedValue(windows);
+    mocked(providers.geminiTranscript).mockResolvedValue({ windows, fault: null });
     mocked(providers.supadataCaptions).mockResolvedValue(captions);
     await startVideoDownload(1);
     expect(providers.assembleTranscript).toHaveBeenCalledWith(
@@ -309,8 +312,8 @@ describe('step A', () => {
     ['there is too little speech', []],
   ])('saves the captions alone when %s', async (_name, missing) => {
     mocked(providers.geminiTranscript).mockResolvedValue({
-      segments: [],
-      missing,
+      windows: { segments: [], missing },
+      fault: null,
     });
     mocked(providers.assembleTranscript).mockReturnValue(null);
     mocked(providers.supadataCaptions).mockResolvedValue({
@@ -384,6 +387,144 @@ describe('step A', () => {
     await startVideoDownload(1);
     expect(providers.geminiTranscript).not.toHaveBeenCalled();
     expect(failureCode(state)).toEqual(['ALL_TRANSCRIPT_PROVIDERS_FAILED']);
+  });
+
+  const heardNothing = { windows: null, fault: 'no_speech' };
+  const busyCaptions = { busy: true };
+  it.each<[string, string, string, () => void]>([
+    [
+      'PROVIDER_BUSY',
+      'The transcription service is at its limit, try again later',
+      'Gemini was at its limit',
+      () => mocked(providers.geminiTranscript).mockResolvedValue({ windows: null, fault: 'busy' }),
+    ],
+    [
+      'PROVIDER_BUSY',
+      'The transcription service is at its limit, try again later',
+      'the duration could not be asked for',
+      () => mocked(providers.estimateDuration).mockResolvedValue({ ok: false, reason: 'busy' }),
+    ],
+    [
+      'PROVIDER_BUSY',
+      'The transcription service is at its limit, try again later',
+      'only the captions service was at its limit',
+      () => {
+        mocked(providers.estimateDuration).mockResolvedValue({ ok: false, reason: 'unavailable' });
+        mocked(providers.supadataCaptions).mockResolvedValue(busyCaptions);
+      },
+    ],
+    [
+      'NO_SPEECH',
+      'The video has too little speech to transcribe',
+      'Gemini heard nothing',
+      () => mocked(providers.geminiTranscript).mockResolvedValue(heardNothing),
+    ],
+    [
+      'NO_SPEECH',
+      'The video has too little speech to transcribe',
+      'Gemini heard nothing and the captions service was at its limit',
+      () => {
+        mocked(providers.geminiTranscript).mockResolvedValue(heardNothing);
+        mocked(providers.supadataCaptions).mockResolvedValue(busyCaptions);
+      },
+    ],
+    [
+      'NO_SPEECH',
+      'The video has too little speech to transcribe',
+      'Gemini heard two lines',
+      () => {
+        mocked(providers.geminiTranscript).mockResolvedValue({
+          windows: { segments: [{ seconds: 0, text: 'Oi' }, { seconds: 100, text: 'Tchau' }], missing: [] },
+          fault: 'no_speech',
+        });
+        mocked(providers.assembleTranscript).mockReturnValue(null);
+      },
+    ],
+    [
+      'ALL_TRANSCRIPT_PROVIDERS_FAILED',
+      'No transcript could be generated',
+      'nobody says why',
+      () => mocked(providers.geminiTranscript).mockResolvedValue({ windows: null, fault: null }),
+    ],
+    [
+      'ALL_TRANSCRIPT_PROVIDERS_FAILED',
+      'No transcript could be generated',
+      'providers were at their limit but YouTube does not show the video',
+      () => {
+        mocked(providers.youtubeOEmbed).mockResolvedValue({ status: 404 });
+        mocked(providers.estimateDuration).mockResolvedValue({ ok: false, reason: 'busy' });
+        mocked(providers.supadataCaptions).mockResolvedValue(busyCaptions);
+      },
+    ],
+    [
+      'ALL_TRANSCRIPT_PROVIDERS_FAILED',
+      'No transcript could be generated',
+      'Google refuses a video YouTube shows, and only the captions service was at its limit',
+      () => {
+        mocked(providers.estimateDuration).mockResolvedValue({ ok: false, reason: 'rejected' });
+        mocked(providers.supadataCaptions).mockResolvedValue(busyCaptions);
+      },
+    ],
+    [
+      'ALL_TRANSCRIPT_PROVIDERS_FAILED',
+      'No transcript could be generated',
+      "Gemini's answer could not be used, and only the captions service was at its limit",
+      () => {
+        mocked(providers.geminiTranscript).mockResolvedValue({ windows: null, fault: null });
+        mocked(providers.supadataCaptions).mockResolvedValue(busyCaptions);
+      },
+    ],
+    [
+      'PROVIDER_BUSY',
+      'The transcription service is at its limit, try again later',
+      'Gemini and the captions service were both at their limit',
+      () => {
+        mocked(providers.geminiTranscript).mockResolvedValue({ windows: null, fault: 'busy' });
+        mocked(providers.supadataCaptions).mockResolvedValue(busyCaptions);
+      },
+    ],
+    [
+      'DAILY_CAP_REACHED',
+      'Daily processing limit reached, try again tomorrow',
+      'our own limit kept Gemini out, whatever the captions service said',
+      () => {
+        mocked(providers.reserveDailyMinutes).mockResolvedValue('global');
+        mocked(providers.supadataCaptions).mockResolvedValue(busyCaptions);
+      },
+    ],
+  ])('fails as %s (%s) when %s', async (code, message, _name, arrange) => {
+    arrange();
+    const state = ledger(1);
+    await startVideoDownload(1);
+    expect(failureCode(state)).toEqual([code]);
+    expect(state.update.set.mock.calls[0][0].errorMessage).toBe(message);
+    expect(refundVideoCredits).toHaveBeenCalledTimes(1);
+    expect(claims.saveTranscript).not.toHaveBeenCalled();
+  });
+
+  it('asks nothing of Gemini and reserves nothing when the duration could not be asked for', async () => {
+    mocked(providers.estimateDuration).mockResolvedValue({ ok: false, reason: 'busy' });
+    ledger(1);
+    await startVideoDownload(1);
+    expect(providers.reserveDailyMinutes).not.toHaveBeenCalled();
+    expect(providers.geminiTranscript).not.toHaveBeenCalled();
+    expect(providers.supadataCaptions).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets the captions rescue a video Gemini heard nothing in', async () => {
+    mocked(providers.geminiTranscript).mockResolvedValue(heardNothing);
+    mocked(providers.supadataCaptions).mockResolvedValue({
+      text: 'legenda',
+      provider: 'supadata',
+      segments: [{ time: '00:02', text: 'legenda' }],
+    });
+    const state = ledger(1);
+    await startVideoDownload(1);
+    expect(claims.saveTranscript).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ provider: 'supadata' })
+    );
+    expect(failureCode(state)).toEqual([]);
   });
 
   it('fails with a refund when something unexpected breaks', async () => {
@@ -572,6 +713,17 @@ describe('queued jobs', () => {
       expect.stringContaining(`NOT IN ('transcribed', 'ai', 'reaped')`)
     );
     expect(refundVideoCredits).not.toHaveBeenCalled();
+  });
+
+  it('a job that failed at the provider stays the general failure', async () => {
+    mocked(VideoRepository.findOne).mockImplementation(async () =>
+      video({ supadataJobId: 'job-1', lastStage: 'job' })
+    );
+    mocked(providers.pollSupadataJob).mockResolvedValue('failed');
+    const state = ledger(1);
+    await pollJob(1);
+    expect(failureCode(state)).toEqual(['ALL_TRANSCRIPT_PROVIDERS_FAILED']);
+    expect(refundVideoCredits).toHaveBeenCalledTimes(1);
   });
 
   it.each([

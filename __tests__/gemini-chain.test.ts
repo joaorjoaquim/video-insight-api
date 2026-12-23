@@ -15,6 +15,7 @@ import {
   durationFromTokens,
   estimateDuration,
   extractYouTubeId,
+  faultOf,
   geminiTranscript,
   parseTranscript,
   planWindows,
@@ -98,8 +99,12 @@ function gemini(
   return sent;
 }
 
-const transcribe = (duration: number) =>
-  geminiTranscript(ctx, ID, duration, Date.now() + 150_000);
+/** The whole answer: what was kept, and why nothing more could be. */
+const attempt = (duration: number, deadline = Date.now() + 150_000) =>
+  geminiTranscript(ctx, ID, duration, deadline);
+
+const transcribe = async (duration: number) =>
+  (await attempt(duration)).windows;
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -355,9 +360,101 @@ describe('geminiTranscript', () => {
 
   it('makes no request past the deadline or without a key', async () => {
     gemini(900, () => undefined);
-    expect(await geminiTranscript(ctx, ID, 900, Date.now() - 1)).toBeNull();
+    expect((await attempt(900, Date.now() - 1)).windows).toBeNull();
     delete process.env.GEMINI_API_KEY;
     expect(await transcribe(900)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('why a transcript could not be made', () => {
+  it.each<[string[], number, string | null]>([
+    [['silent', 'silent', 'silent'], 0, 'no_speech'],
+    [['good', 'silent'], 2, 'no_speech'],
+    [['good'], 2, 'no_speech'],
+    [['good', 'silent'], 3, null],
+    [['good', 'good'], 40, null],
+    [['silent', 'unusable'], 0, null],
+    [['unusable', 'unusable'], 0, null],
+    [['good', 'refused'], 10, 'busy'],
+    [['silent', 'overloaded'], 0, 'busy'],
+    [['dropped'], 0, 'busy'],
+    [['good', 'unusable', 'refused'], 10, 'busy'],
+    [[], 0, null],
+  ])('windows %j with %i lines: %s', (kinds, lines, fault) => {
+    expect(faultOf(kinds as Parameters<typeof faultOf>[0], lines)).toBe(fault);
+  });
+
+  it('hears nothing in any window: no speech, nothing kept', async () => {
+    const sent = gemini(900, () => answer(''));
+    expect(await attempt(900)).toEqual({ windows: null, fault: 'no_speech' });
+    expect(sent).toHaveLength(3);
+  });
+
+  it('a short video with two lines is no speech, and its lines are kept', async () => {
+    gemini(200, () => answer(`${stamp(0)} ${PT}\n${stamp(100)} ${PT}`));
+    const { windows, fault } = await attempt(200);
+    expect(fault).toBe('no_speech');
+    expect(windows?.segments).toHaveLength(2);
+    expect(windows?.missing).toEqual([]);
+  });
+
+  it('asks a short video once more before believing its only window is silent', async () => {
+    let sent = gemini(200, (_request, nth) => (nth === 0 ? answer('') : undefined));
+    let result = await attempt(200);
+    expect(sent).toHaveLength(2);
+    expect(result.fault).toBeNull();
+    expect(result.windows?.missing).toEqual([]);
+
+    sent = gemini(200, () => answer(''));
+    result = await attempt(200);
+    expect(sent).toHaveLength(2);
+    expect(result).toEqual({ windows: null, fault: 'no_speech' });
+  });
+
+  it('a rate limit is busy', async () => {
+    gemini(5400, ({ start }) => (start === 300 ? json(429) : undefined));
+    expect((await attempt(5400)).fault).toBe('busy');
+  });
+
+  it('an overload that outlasts its repeats is busy', async () => {
+    gemini(900, ({ start }) => (start === 300 ? json(503) : undefined));
+    const { windows, fault } = await attempt(900);
+    expect(fault).toBe('busy');
+    expect(windows?.missing).toEqual([{ start: 300, end: 600 }]);
+  });
+
+  it('nothing sent past the deadline is busy', async () => {
+    gemini(900, () => undefined);
+    expect(await attempt(900, Date.now() - 1)).toEqual({
+      windows: null,
+      fault: 'busy',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('a refusal of the request itself has no fault', async () => {
+    gemini(900, ({ start }) => (start === 300 ? json(400) : undefined));
+    expect(await attempt(900)).toEqual({ windows: null, fault: null });
+  });
+
+  it('a blocked window has no fault', async () => {
+    gemini(900, ({ start }) =>
+      start >= 300 && start < 600 ? answer('', 'RECITATION') : undefined
+    );
+    const { windows, fault } = await attempt(900);
+    expect(fault).toBeNull();
+    expect(windows?.missing).toHaveLength(2);
+  });
+
+  it('a whole transcript has no fault', async () => {
+    gemini(900, () => undefined);
+    expect((await attempt(900)).fault).toBeNull();
+  });
+
+  it('without a key: no fault, no request', async () => {
+    delete process.env.GEMINI_API_KEY;
+    expect(await attempt(900)).toEqual({ windows: null, fault: null });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -423,11 +520,26 @@ describe('estimateDuration', () => {
     [400, 'rejected'],
     [403, 'rejected'],
     [404, 'rejected'],
-    [429, 'unavailable'],
-    [503, 'unavailable'],
+    [401, 'unavailable'],
+    [429, 'busy'],
+    [503, 'busy'],
   ])('reads HTTP %i as %s', async (status, reason) => {
     fetchMock.mockResolvedValue(json(status));
     expect(await estimateDuration(ID)).toEqual({ ok: false, reason });
+  });
+
+  it('reads no answer as busy', async () => {
+    fetchMock.mockRejectedValue(new DOMException('timed out', 'TimeoutError'));
+    expect(await estimateDuration(ID)).toEqual({ ok: false, reason: 'busy' });
+  });
+
+  it('is unavailable without a key, and asks nothing', async () => {
+    delete process.env.GEMINI_API_KEY;
+    expect(await estimateDuration(ID)).toEqual({
+      ok: false,
+      reason: 'unavailable',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('returns seconds', async () => {
@@ -521,6 +633,25 @@ describe('Supadata', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toContain('text=false&mode=native');
     expect(result).toMatchObject({ segments: [{ time: '01:01', text: 'Olá' }] });
+  });
+
+  it('says busy for a limit, an overload and no answer', async () => {
+    fetchMock.mockResolvedValueOnce(json(429));
+    expect(await supadataCaptions(ctx)).toEqual({ busy: true });
+    fetchMock.mockResolvedValueOnce(json(503));
+    expect(await supadataCaptions(ctx)).toEqual({ busy: true });
+    fetchMock.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
+    expect(await supadataCaptions(ctx)).toEqual({ busy: true });
+  });
+
+  it('says nothing for a video without captions, an empty answer or no key', async () => {
+    fetchMock.mockResolvedValueOnce(json(404));
+    expect(await supadataCaptions(ctx)).toBeNull();
+    fetchMock.mockResolvedValueOnce(json(200, { content: [] }));
+    expect(await supadataCaptions(ctx)).toBeNull();
+    delete process.env.SUPADATA_API_KEY;
+    expect(await supadataCaptions(ctx)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('never asks for a failed job again', async () => {

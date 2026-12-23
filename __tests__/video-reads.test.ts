@@ -133,6 +133,21 @@ describe('answers of the read routes', () => {
     expect(body).not.toHaveProperty('progress');
   });
 
+  it.each(['NO_SPEECH', 'PROVIDER_BUSY'])(
+    'the status, the list and the detail carry %s',
+    async (failureCode) => {
+      const failed = row({ status: 'failed', failureCode });
+      mocked(VideoRepository.findOne).mockResolvedValue(failed);
+      list([failed]);
+      const status = await app.inject({ url: '/video/1/status', headers });
+      const detail = await app.inject({ url: '/video/1', headers });
+      const listed = await app.inject({ url: '/video', headers });
+      expect(status.json().failureCode).toBe(failureCode);
+      expect(detail.json().failureCode).toBe(failureCode);
+      expect(listed.json().videos[0].failureCode).toBe(failureCode);
+    }
+  );
+
   it('the detail sends the speech once', async () => {
     mocked(VideoRepository.findOne).mockResolvedValue(row());
     const timed = (await app.inject({ url: '/video/1', headers })).json();

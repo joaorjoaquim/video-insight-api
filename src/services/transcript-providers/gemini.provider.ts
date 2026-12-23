@@ -47,11 +47,21 @@ export interface TimedSegment {
 
 export type DurationEstimate =
   | { ok: true; seconds: number }
-  | { ok: false; reason: 'rejected' | 'unavailable' };
+  // busy: Google was at its limit or did not answer, so asking later may work
+  | { ok: false; reason: 'rejected' | 'unavailable' | 'busy' };
 
 export interface GeminiTranscript {
   segments: TimedSegment[];
   missing: TranscriptWindow[];
+}
+
+/** Why the windows were not enough, when the answers themselves say it. */
+export type TranscriptFault = 'busy' | 'no_speech';
+
+export interface GeminiAttempt {
+  /** The windows worth keeping, or null when there is nothing to keep. */
+  windows: GeminiTranscript | null;
+  fault: TranscriptFault | null;
 }
 
 type Outcome =
@@ -68,6 +78,8 @@ interface RequestOptions {
 interface Piece {
   window: TranscriptWindow;
   segments: TimedSegment[] | null;
+  /** How the last request for this piece ended. */
+  kind: Outcome['kind'];
 }
 
 interface GenerateContentResponse {
@@ -136,6 +148,9 @@ export async function estimateDuration(id: string): Promise<DurationEstimate> {
     if ([400, 403, 404].includes(response.status)) {
       return { ok: false, reason: 'rejected' };
     }
+    if (response.status === 429 || response.status >= 500) {
+      return { ok: false, reason: 'busy' };
+    }
     if (!response.ok) return { ok: false, reason: 'unavailable' };
 
     const { totalTokens } = (await response.json()) as { totalTokens?: number };
@@ -143,7 +158,7 @@ export async function estimateDuration(id: string): Promise<DurationEstimate> {
       ? { ok: true, seconds: durationFromTokens(totalTokens) }
       : { ok: false, reason: 'unavailable' };
   } catch {
-    return { ok: false, reason: 'unavailable' };
+    return { ok: false, reason: 'busy' };
   }
 }
 
@@ -278,17 +293,37 @@ const joinText = (segments: TimedSegment[]) =>
   segments.map((segment) => segment.text).join('\n');
 
 /**
+ * Busy when a window met a limit, an overload or no answer: later it may work. No speech only when every window was
+ * answered and almost nothing was said. A blocked or half-covered window says neither.
+ */
+export function faultOf(
+  kinds: Array<Outcome['kind']>,
+  keptLines: number
+): TranscriptFault | null {
+  if (
+    kinds.some((kind) => ['refused', 'overloaded', 'dropped'].includes(kind))
+  ) {
+    return 'busy';
+  }
+  const heardAll =
+    kinds.length > 0 &&
+    kinds.every((kind) => kind === 'good' || kind === 'silent');
+  return heardAll && keptLines < MIN_SEGMENTS ? 'no_speech' : null;
+}
+
+/**
  * Transcribes a public YouTube video in parallel windows. What may have been billed is asked for again at most once.
- * Returns the good windows and the ones still missing, or null when there is nothing to keep.
+ * Returns the good windows and the ones still missing, or no windows when there is nothing to keep.
  */
 export async function geminiTranscript(
   ctx: VideoPipelineContext,
   id: string,
   duration: number,
   deadline: number
-): Promise<GeminiTranscript | null> {
-  if (!process.env.GEMINI_API_KEY) return null;
+): Promise<GeminiAttempt> {
+  if (!process.env.GEMINI_API_KEY) return { windows: null, fault: null };
 
+  const windows = planWindows(duration);
   const limit = createLimiter(MAX_IN_FLIGHT);
   const stop = new AbortController();
   let rateLimited = false;
@@ -424,6 +459,7 @@ export async function geminiTranscript(
   const toPiece = (window: TranscriptWindow, outcome: Outcome): Piece => ({
     window,
     segments: outcome.kind === 'good' ? outcome.segments : null,
+    kind: outcome.kind,
   });
 
   const transcribeWindow = async (
@@ -444,13 +480,15 @@ export async function geminiTranscript(
         )
       );
     }
+    if (first.kind === 'silent' && windows.length === 1 && !halted()) {
+      // One empty answer would decide that the whole video has no speech, so it is asked for once more.
+      return [toPiece(window, await ask(window, 2))];
+    }
     return [toPiece(window, first)];
   };
 
-  const pieces = (
-    await Promise.all(planWindows(duration).map(transcribeWindow))
-  ).flat();
-  if (stop.signal.aborted) return null;
+  const pieces = (await Promise.all(windows.map(transcribeWindow))).flat();
+  if (stop.signal.aborted) return { windows: null, fault: null };
 
   await fixTranslatedPieces(pieces, request);
 
@@ -462,13 +500,20 @@ export async function geminiTranscript(
       const key = `${seconds} ${text}`;
       return !seen.has(key) && seen.add(key);
     });
-  if (!segments.length) return null;
+  const fault = faultOf(
+    pieces.map((piece) => piece.kind),
+    segments.length
+  );
+  if (!segments.length) return { windows: null, fault };
 
   return {
-    segments,
-    missing: pieces
-      .filter((piece) => !piece.segments)
-      .map((piece) => piece.window),
+    windows: {
+      segments,
+      missing: pieces
+        .filter((piece) => !piece.segments)
+        .map((piece) => piece.window),
+    },
+    fault,
   };
 }
 

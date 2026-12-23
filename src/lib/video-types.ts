@@ -40,6 +40,8 @@ export type FailureCode =
   | 'VIDEO_TOO_LONG'
   | 'DAILY_CAP_REACHED'
   | 'PROVIDER_RATE_LIMITED'
+  | 'NO_SPEECH'
+  | 'PROVIDER_BUSY'
   | 'UNKNOWN';
 
 export type ProcessingProvider =

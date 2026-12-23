@@ -19,7 +19,10 @@ import { untimedLines } from '../lib/untimed-lines';
 import { buildPipelineContext, failVideo } from '../lib/fail-video';
 import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
-import type { VideoPipelineContext } from '../lib/video-types';
+import type {
+  FailVideoOptions,
+  VideoPipelineContext,
+} from '../lib/video-types';
 import {
   assembleTranscript,
   estimateDuration,
@@ -145,9 +148,16 @@ async function transcribeVideo(
   let transcript: TranscriptResult | null = null;
   let duration: number | undefined;
   let cap: 'user' | 'global' | null = null;
+  let hasNoSpeech = false;
+  let isBusy = false;
+  let isShown = false;
+  // Gemini answered about the video itself (refused it, or its answer was not usable): then a captions service at
+  // its limit is not why the video failed, and "later" would promise what nobody knows.
+  let hasGeminiVerdict = false;
 
   if (youtubeId) {
     const page = await youtubeOEmbed(youtubeId);
+    isShown = page.status === 200;
     await updateVideo(ctx.videoId, {
       videoId: youtubeId,
       ...(page.title && { title: page.title }),
@@ -167,12 +177,16 @@ async function transcribeVideo(
       const reserved = await tryReserve(ctx, duration);
       if (reserved === 'user' || reserved === 'global') cap = reserved;
       if (reserved === 'ok') {
-        windows = await geminiTranscript(
+        const attempt = await geminiTranscript(
           ctx,
           youtubeId,
           duration,
           geminiDeadline
         );
+        windows = attempt.windows;
+        hasNoSpeech = attempt.fault === 'no_speech';
+        isBusy = attempt.fault === 'busy';
+        hasGeminiVerdict = !isBusy;
       }
     } else if (
       // Google answers the same 400 for a missing video and for a bad key of ours; YouTube settles which one it is.
@@ -185,6 +199,10 @@ async function transcribeVideo(
         message: 'Video is private, removed or unavailable',
       });
       return;
+    } else if (estimate.reason === 'busy') {
+      isBusy = true;
+    } else if (estimate.reason === 'rejected') {
+      hasGeminiVerdict = true;
     }
   }
 
@@ -194,6 +212,7 @@ async function transcribeVideo(
   if (!transcript) {
     const captions = await supadataCaptions(ctx);
     const captioned = captions && 'text' in captions ? captions : null;
+    if (captions && 'busy' in captions && !hasGeminiVerdict) isBusy = true;
 
     if (windows?.missing.length) {
       transcript = assembleTranscript(windows, captioned?.segments, duration);
@@ -226,21 +245,50 @@ async function transcribeVideo(
 
   await failVideo(
     ctx,
-    cap
-      ? {
-          stage: 'transcribe',
-          code: 'DAILY_CAP_REACHED',
-          message:
-            cap === 'user'
-              ? `You reached today's limit of ${userDailyMinutes()} minutes of video, try again tomorrow`
-              : 'Daily processing limit reached, try again tomorrow',
-        }
-      : {
-          stage: 'transcribe',
-          code: 'ALL_TRANSCRIPT_PROVIDERS_FAILED',
-          message: 'No transcript could be generated',
-        }
+    // "Later" is only true for a video YouTube still shows.
+    whyNoTranscript({ cap, hasNoSpeech, isBusy: isBusy && isShown })
   );
+}
+
+/**
+ * What a person is told when no transcript could be made. The first that applies: our own daily limit; a video
+ * Gemini heard whole and found nearly silent, whatever the captions service answered; a provider at its limit.
+ * The messages reach the client and the refund's description, so they name no provider.
+ */
+function whyNoTranscript(seen: {
+  cap: 'user' | 'global' | null;
+  hasNoSpeech: boolean;
+  isBusy: boolean;
+}): FailVideoOptions {
+  if (seen.cap) {
+    return {
+      stage: 'transcribe',
+      code: 'DAILY_CAP_REACHED',
+      message:
+        seen.cap === 'user'
+          ? `You reached today's limit of ${userDailyMinutes()} minutes of video, try again tomorrow`
+          : 'Daily processing limit reached, try again tomorrow',
+    };
+  }
+  if (seen.hasNoSpeech) {
+    return {
+      stage: 'transcribe',
+      code: 'NO_SPEECH',
+      message: 'The video has too little speech to transcribe',
+    };
+  }
+  if (seen.isBusy) {
+    return {
+      stage: 'transcribe',
+      code: 'PROVIDER_BUSY',
+      message: 'The transcription service is at its limit, try again later',
+    };
+  }
+  return {
+    stage: 'transcribe',
+    code: 'ALL_TRANSCRIPT_PROVIDERS_FAILED',
+    message: 'No transcript could be generated',
+  };
 }
 
 /**

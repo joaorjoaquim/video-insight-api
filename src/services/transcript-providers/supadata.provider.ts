@@ -49,10 +49,15 @@ function extractSegments(
   }));
 }
 
-/** Existing captions only (`mode=native`): generated transcripts are a paid quota there. */
+/**
+ * Existing captions only (`mode=native`): generated transcripts are a paid quota there. `busy` means the service was
+ * at its limit or did not answer, which says nothing about the video.
+ */
 export async function supadataCaptions(
   ctx: VideoPipelineContext
-): Promise<TranscriptResult | { pending: true; jobId: string } | null> {
+): Promise<
+  TranscriptResult | { pending: true; jobId: string } | { busy: true } | null
+> {
   const apiKey = process.env.SUPADATA_API_KEY;
   if (!apiKey) return null;
 
@@ -91,6 +96,7 @@ export async function supadataCaptions(
     });
 
     if (queued) return { pending: true, jobId: data.jobId };
+    if (res.status === 429 || res.status >= 500) return { busy: true };
     if (!text) return null;
     return {
       text,
@@ -108,7 +114,7 @@ export async function supadataCaptions(
       errorCode: 'SUPADATA_FAILED',
       errorMessage: error instanceof Error ? error.message : 'Request failed',
     });
-    return null;
+    return { busy: true };
   }
 }
 
