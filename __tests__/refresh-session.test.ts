@@ -29,6 +29,12 @@ jest.mock('../src/lib/rate-limit-store', () => ({
   ...jest.requireActual('../src/lib/rate-limit-store'),
   deleteExpiredRateLimits: jest.fn(),
 }));
+// The sweep of abandoned videos runs for real, over the lists these two answer.
+jest.mock('../src/lib/claim-video', () => ({
+  ...jest.requireActual('../src/lib/claim-video'),
+  findDead: jest.fn(async () => []),
+  findWaiting: jest.fn(async () => []),
+}));
 
 import { buildServer } from '../src/server';
 import { UserRepository } from '../src/repositories/user.repository';
@@ -40,6 +46,7 @@ import {
 import { runExpirePromoCodes } from '../src/services/cron.service';
 import { expirePromoCodes } from '../src/services/promo.service';
 import { deleteExpiredRateLimits } from '../src/lib/rate-limit-store';
+import { findDead, findWaiting } from '../src/lib/claim-video';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
 let app: FastifyInstance;
@@ -122,5 +129,25 @@ describe('the daily clean-up', () => {
     expect(deleteExpiredSessions).toHaveBeenCalledTimes(1);
     await expect(runExpirePromoCodes()).resolves.toEqual({ expired: 2 });
     expect(deleteExpiredRateLimits).toHaveBeenCalledTimes(2);
+  });
+
+  it('sweeps the abandoned videos, and a failure there does not stop the other parts', async () => {
+    mocked(expirePromoCodes).mockResolvedValue(2);
+    mocked(findDead).mockRejectedValueOnce(new Error('videos')).mockResolvedValue([]);
+    // A part still working when the sweep fails is waited for, not abandoned.
+    let hasFinished = false;
+    mocked(deleteExpiredRateLimits).mockImplementationOnce(async () => {
+      await new Promise((done) => setTimeout(done, 30));
+      hasFinished = true;
+      return [0];
+    });
+    await expect(runExpirePromoCodes()).rejects.toThrow('videos');
+    expect(hasFinished).toBe(true);
+    expect(expirePromoCodes).toHaveBeenCalledTimes(1);
+    expect(deleteExpiredSessions).toHaveBeenCalledTimes(1);
+    expect(deleteExpiredRateLimits).toHaveBeenCalledTimes(1);
+    await expect(runExpirePromoCodes()).resolves.toEqual({ expired: 2 });
+    expect(findDead).toHaveBeenCalledTimes(2);
+    expect(findWaiting).toHaveBeenCalledTimes(1);
   });
 });

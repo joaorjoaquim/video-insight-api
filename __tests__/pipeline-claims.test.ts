@@ -603,8 +603,8 @@ describe('step B and the reaper', () => {
     );
   };
 
-  it('does nothing when another request owns the analysis', async () => {
-    await startAnalysis(1);
+  it('does nothing when another request owns the analysis, and says so', async () => {
+    expect(await startAnalysis(1)).toBe(false);
     expect(providers.reserveAnalysis).not.toHaveBeenCalled();
     expect(analyzeTranscript).not.toHaveBeenCalled();
     expect(claims.completeVideo).not.toHaveBeenCalled();
@@ -612,7 +612,7 @@ describe('step B and the reaper', () => {
 
   it('completes with the analysis, its version and language', async () => {
     analyzing();
-    await startAnalysis(1);
+    expect(await startAnalysis(1)).toBe(true);
 
     expect(analyzeTranscript).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -696,8 +696,22 @@ describe('step B and the reaper', () => {
   it('fails an abandoned video that has no transcript', async () => {
     mocked(claims.claimStale).mockResolvedValue(true);
     const state = ledger(1);
-    await reapVideo(1);
+    expect(await reapVideo(1)).toBe(true);
     expect(failureCode(state)).toEqual(['PROCESSING_TIMEOUT']);
+  });
+
+  it('says a video was not reaped when it finished in between', async () => {
+    mocked(claims.claimStale).mockResolvedValue(true);
+    ledger(0);
+    expect(await reapVideo(1)).toBe(false);
+    mocked(VideoRepository.findOne).mockImplementation(async () => video(saved));
+    expect(await reapVideo(1)).toBe(false);
+    expect(refundVideoCredits).not.toHaveBeenCalled();
+  });
+
+  it('says a video is not stale without touching it', async () => {
+    expect(await reapVideo(1)).toBe(false);
+    expect(connectionSource.transaction).not.toHaveBeenCalled();
   });
 });
 

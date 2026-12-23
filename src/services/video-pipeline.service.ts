@@ -487,34 +487,33 @@ async function pollVdcJob(
   return status.data?.status === 'failed' ? 'failed' : 'pending';
 }
 
-/** Step B: from a saved transcript to the finished video. */
-export async function startAnalysis(videoId: number): Promise<void> {
-  if (!(await claimForAnalysis(videoId))) return;
+/** Step B: from a saved transcript to the finished video. Returns false when another request owns the analysis. */
+export async function startAnalysis(videoId: number): Promise<boolean> {
+  if (!(await claimForAnalysis(videoId))) return false;
 
   await runInContext(videoId, async (ctx, video) => {
     await completeWithTranscript(ctx, video);
   });
+  return true;
 }
 
 /**
- * Settles a video abandoned by a killed function. Returns false when it is not stale. The claim comes first because
- * runInContext may write the row, which would make it look fresh.
+ * Settles a video abandoned by a killed function. Returns whether it failed it: false when the video is not stale,
+ * and when it finished between the claim and the failure. The claim comes first because runInContext may write the
+ * row, which would make it look fresh.
  */
 export async function reapVideo(videoId: number): Promise<boolean> {
   if (!(await claimStale(videoId))) return false;
 
-  await runInContext(videoId, async (ctx, video) => {
-    if (video.transcription) {
-      await failAnalysis(ctx);
-      return;
-    }
-    await failVideo(ctx, {
-      stage: 'poll',
-      code: 'PROCESSING_TIMEOUT',
-      message: 'Processing timed out',
-    });
-  });
-  return true;
+  return runInContext(videoId, (ctx, video) =>
+    video.transcription
+      ? failAnalysis(ctx)
+      : failVideo(ctx, {
+          stage: 'poll',
+          code: 'PROCESSING_TIMEOUT',
+          message: 'Processing timed out',
+        })
+  );
 }
 
 async function completeWithTranscript(
@@ -555,7 +554,8 @@ async function completeWithTranscript(
       errorMessage: error instanceof Error ? error.message : 'Unknown error',
       errorCode: 'ANALYSIS_FAILED',
     });
-    return failAnalysis(ctx);
+    await failAnalysis(ctx);
+    return;
   }
 
   const { dashboard, tokensUsed, model, complete } = analysis;
@@ -587,8 +587,8 @@ async function completeWithTranscript(
 }
 
 /** Nobody pays for a video without its summary. The transcript stays, so sending the link again only redoes this. */
-async function failAnalysis(ctx: VideoPipelineContext): Promise<void> {
-  await failVideo(ctx, {
+function failAnalysis(ctx: VideoPipelineContext): Promise<boolean> {
+  return failVideo(ctx, {
     stage: 'ai',
     code: 'ANALYSIS_FAILED',
     message: 'The transcript is ready, but the summary could not be made',

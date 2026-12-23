@@ -7,6 +7,23 @@ import { VideoRepository } from '../repositories/video.repository';
 
 type VideoUpdate = UpdateQueryBuilder<VideoEntity>;
 
+// There is no heartbeat: only a write to the row moves "updatedAt". No function outlives the platform's 300 s
+// (vercel.json), so a row nobody wrote for longer than that has nothing running behind it. A job queued at a provider
+// is the provider's time, not ours.
+export const STALE_AFTER_SECONDS = 360;
+export const STALE_WITH_JOB_SECONDS = 1800;
+
+/** A video with its transcript saved is not dead: the next status poll, or the daily sweep, starts its analysis. */
+const WAITS_FOR_ANALYSIS = `status = 'transcribing' AND "lastStage" IS NOT DISTINCT FROM 'transcribed'`;
+const UNTOUCHED = `"updatedAt" < now() - interval '${STALE_AFTER_SECONDS} seconds'`;
+
+/** One condition for the claim and for the sweep's list, so both always agree on who is dead. */
+const IS_DEAD = `status IN ('pending', 'transcribing', 'downloaded')
+  AND NOT (${WAITS_FOR_ANALYSIS})
+  AND "updatedAt" < now() - CASE
+    WHEN transcription IS NULL AND ("supadataJobId" IS NOT NULL OR "transcriptionId" IS NOT NULL)
+    THEN interval '${STALE_WITH_JOB_SECONDS} seconds' ELSE interval '${STALE_AFTER_SECONDS} seconds' END`;
+
 async function claim(
   videoId: number,
   values: Partial<VideoEntity>,
@@ -78,15 +95,26 @@ export function claimStale(videoId: number): Promise<boolean> {
   return claim(
     videoId,
     { status: 'transcribing', lastStage: 'reaped' },
-    (update) =>
-      update.andWhere(
-        `status IN ('transcribing', 'downloaded')
-         AND "lastStage" IS DISTINCT FROM 'transcribed'
-         AND "updatedAt" < now() - CASE
-           WHEN transcription IS NULL AND ("supadataJobId" IS NOT NULL OR "transcriptionId" IS NOT NULL)
-           THEN interval '30 minutes' ELSE interval '15 minutes' END`
-      )
+    (update) => update.andWhere(IS_DEAD)
   );
+}
+
+async function oldestWhere(condition: string, limit: number): Promise<number[]> {
+  const rows: Array<{ id: number }> = await VideoRepository.query(
+    `SELECT id FROM videos WHERE ${condition} ORDER BY "updatedAt", id LIMIT $1`,
+    [limit]
+  );
+  return rows.map((row) => row.id);
+}
+
+/** The videos a claimStale would take now, oldest first. It claims nothing. */
+export function findDead(limit: number): Promise<number[]> {
+  return oldestWhere(IS_DEAD, limit);
+}
+
+/** The videos whose transcript is saved and whose analysis nobody came back to start, oldest first. */
+export function findWaiting(limit: number): Promise<number[]> {
+  return oldestWhere(`${WAITS_FOR_ANALYSIS} AND ${UNTOUCHED}`, limit);
 }
 
 export function completeVideo(

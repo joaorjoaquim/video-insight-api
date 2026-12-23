@@ -66,7 +66,7 @@ src/
 │   ├── promo.service.ts                  # Promo code redemption (DB transaction), admin create/list
 │   ├── account.service.ts                # Delete and export an account, daily clean-up
 │   ├── share.service.ts                  # Public links: open, close, what a visitor sees, reports
-│   └── cron.service.ts                   # runExpirePromoCodes, runWeeklyCreditRestore
+│   └── cron.service.ts                   # runExpirePromoCodes (the daily clean-up, with sweepAbandonedVideos), runWeeklyCreditRestore
 ├── controllers/                          # Request handlers
 │   ├── auth.controller.ts
 │   ├── credit.controller.ts
@@ -119,7 +119,7 @@ src/
 | POST | `/credits/admin/deduct` | X-Admin-Hash | Deduct credits from user |
 | POST | `/credits/admin/promo` | X-Admin-Hash | Create promo code |
 | GET | `/credits/admin/promos` | X-Admin-Hash | List all promo codes |
-| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes, expired sessions, reports older than a year, events older than 29 days, rows of deleted accounts, ended rate-limit windows |
+| GET | `/internal/cron/expire-promos` | Bearer CRON_SECRET | Daily clean-up: expired promo codes, expired sessions, reports older than a year, events older than 29 days, rows of deleted accounts, ended rate-limit windows; and the sweep of abandoned videos |
 | GET | `/internal/cron/restore-credits` | Bearer CRON_SECRET | Restore weekly credit floor (default 100) |
 
 ---
@@ -169,7 +169,9 @@ Rules that keep it correct:
 - The function runs in `gru1`, next to the database (`vercel.json`). `Server-Timing` on every answer is the time spent in the API.
 - Only `lib/claim-video.ts` and `lib/fail-video.ts` move a video between stages. Each is a conditional UPDATE; whoever gets `false` stops. Nothing else writes `status` or `lastStage`.
 - `failVideo` refunds inside the same transaction, once per video, and ignores finished videos. Completion writes nothing to the ledger: the 5 credits of the submission are the price.
-- A video untouched for 15 min (30 with a queued job) was abandoned by a killed function; the next poll settles it (`reapVideo`).
+- A video untouched for 6 min (30 with a queued job) was abandoned by a killed function: `STALE_AFTER_SECONDS`, the platform's 300 s plus one minute, `pending` included. The next poll settles it (`reapVideo`), and so does the daily sweep when nobody polls (`sweepAbandonedVideos`: up to 50 dead videos failed and refunded, up to 2 waiting analyses finished, never a transcript started). `claimStale` and the sweep's list share one SQL condition.
+- A transcript that could not be made fails as `DAILY_CAP_REACHED`, then `NO_SPEECH` (Gemini answered every window and under 3 lines were kept), then `PROVIDER_BUSY` (a 429, a 5xx or no answer from any provider, and YouTube still shows the video), else `ALL_TRANSCRIPT_PROVIDERS_FAILED` (`whyNoTranscript`). The web offers a retry only for the last one.
+- Every `fetch` carries a `signal`; `__tests__/outbound-limits.test.ts` fails when one does not.
 - `GEMINI_USER_DAILY_MINUTES` and `GEMINI_DAILY_MINUTES_CAP` are reserved in `video_processing_logs` before any paid call. No stored reservation, no call.
 - A Gemini window refused for overload (HTTP 5xx) is asked for up to 4 times; an answer that may have been billed is repeated at most once. `RECITATION` (the filter that blocks law read aloud) goes again as two halves.
 - Windows still missing are filled from the video's own captions (`assembleTranscript`). Without captions they show as `[trecho sem transcrição]`, up to 10% of the video; above that the captions alone are used, or the video fails with a refund.
@@ -232,7 +234,7 @@ Expiry is checked at redemption time (real-time) AND via daily cron that marks `
 
 | Schedule | Vercel | Docker/local | What |
 |---|---|---|---|
-| `0 0 * * *` | ✅ (daily, Hobby-compatible) | `node-cron` | Expire promo codes past their `expiresAt` |
+| `0 0 * * *` | ✅ (daily, Hobby-compatible) | `node-cron` (every minute in `local.ts`) | The daily clean-up: expired promo codes and sessions, old rows, and the sweep of abandoned videos |
 | `0 0 * * 0` | ✅ (weekly) | `node-cron` | Restore credits to weekly floor |
 
 ---
