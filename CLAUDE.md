@@ -43,7 +43,8 @@ src/
 │   ├── VideoProcessingLog.ts             # Processing audit trail
 │   ├── PromoCode.ts                      # code, credits, maxUses, usedCount, expiresAt, isActive
 │   ├── PromoCodeRedemption.ts            # promoCodeId, userId, redeemedAt (unique per user+code)
-│   └── RateLimitHit.ts                   # rate_limit_hits: key (rule + keyed hash), hits, expiresAt
+│   ├── RateLimitHit.ts                   # rate_limit_hits: key (rule + keyed hash), hits, expiresAt
+│   └── Setting.ts                        # settings: key, value. A row overrides the env variable of the same name
 ├── repositories/                         # TypeORM data access layer
 │   └── promo-code.repository.ts
 ├── lib/
@@ -52,6 +53,7 @@ src/
 │   ├── ledger.ts                         # The only statements that move a balance: each writes its ledger row too
 │   ├── rate-limit.ts                     # The limiter: keys, timeout, rest after a store failure, the text of the wait
 │   ├── rate-limit-store.ts               # The two statements on rate_limit_hits: count a request, delete ended windows
+│   ├── settings.ts                       # refreshSettings: the table `settings` into this instance, one read in 30 s
 │   └── secure-compare.ts                 # crypto.timingSafeEqual wrapper (SHA-256 hashed)
 ├── services/
 │   ├── user.service.ts                   # User CRUD, OAuth user creation/update, referral code generation
@@ -176,6 +178,7 @@ Rules that keep it correct:
 - A Gemini window refused for overload (HTTP 5xx) is asked for up to 4 times; an answer that may have been billed is repeated at most once. `RECITATION` (the filter that blocks law read aloud) goes again as two halves.
 - Windows still missing are filled from the video's own captions (`assembleTranscript`). Without captions they show as `[trecho sem transcrição]`, up to 10% of the video; above that the captions alone are used, or the video fails with a refund.
 - Both steps must fit `maxDuration` (300 s, `vercel.json`).
+- Four daily limits and two switches change without a deploy: a row of the table `settings` overrides the environment variable of the same name (`src/config/pipeline-limits.ts`: `GEMINI_DAILY_MINUTES_CAP`, `GEMINI_USER_DAILY_MINUTES`, `ANALYSIS_DAILY_CAP`, `ANALYSIS_USER_DAILY_CAP`, `CAPTIONS_ENABLED`, `PAID_FALLBACK_ENABLED`; nothing else is ever read from it). A cap at 0 is the switch for that work. `refreshSettings` runs at the start of step A, step B and the check of a queued job, so an instance learns of a change at its next step, at most 30 s after its last read. The owner writes rows with `scripts/db-setting.mjs` in the workspace. `MAX_VIDEO_MINUTES` is not overridable: the web states the number.
 
 ## Deleting an account
 

@@ -12,6 +12,7 @@ jest.mock('../src/config/db.config', () => ({
 }));
 
 import { logVideoEvent } from '../src/lib/log-video-event';
+import { setOverrides } from '../src/config/pipeline-limits';
 import { connectionSource } from '../src/config/db.config';
 import {
   assembleTranscript,
@@ -776,6 +777,19 @@ describe('Supadata', () => {
     delete process.env.SUPADATA_API_KEY;
     expect(await supadataCaptions(ctx)).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks for no captions while they are switched off, and still checks a job already queued', async () => {
+    setOverrides({ CAPTIONS_ENABLED: 'false' });
+    try {
+      expect(await supadataCaptions(ctx)).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+      fetchMock.mockResolvedValueOnce(json(200, { status: 'failed' }));
+      expect(await pollSupadataJob(ctx, 'job-1')).toBe('failed');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      setOverrides({});
+    }
   });
 
   it('never asks for a failed job again', async () => {

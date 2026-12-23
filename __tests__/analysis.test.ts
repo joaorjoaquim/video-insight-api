@@ -21,6 +21,7 @@ import {
   toSeconds,
 } from '../src/services/analysis/analyze';
 import { askModel } from '../src/services/analysis/ask-model';
+import { setOverrides } from '../src/config/pipeline-limits';
 import { createQuoteFinder } from '../src/services/analysis/locate-quote';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
@@ -139,6 +140,23 @@ describe('askModel', () => {
     const answer = await ask();
     expect(answer.value).toEqual({ ok: true });
     expect(answer.tokens).toHaveLength(2);
+  });
+
+  it('never reaches the paid model while it is switched off', async () => {
+    setOverrides({ PAID_FALLBACK_ENABLED: 'false' });
+    try {
+      request.mockImplementation(async () => refusal(503));
+      createCompletion.mockResolvedValue(openai({ ok: true }));
+      await expect(ask()).rejects.toThrow('Gemini answered 503');
+      expect(modelsAsked()).toEqual([
+        'gemini-3.5-flash-lite',
+        'gemini-3.1-flash-lite',
+        'gemini-3.5-flash-lite',
+      ]);
+      expect(createCompletion).not.toHaveBeenCalled();
+    } finally {
+      setOverrides({});
+    }
   });
 
   it('starts nothing past the deadline', async () => {

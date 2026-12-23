@@ -19,6 +19,7 @@ import { untimedLines } from '../lib/untimed-lines';
 import { buildPipelineContext, failVideo } from '../lib/fail-video';
 import { logVideoEvent } from '../lib/log-video-event';
 import { runWithVideoContext } from '../lib/request-context';
+import { refreshSettings } from '../lib/settings';
 import type {
   FailVideoOptions,
   VideoPipelineContext,
@@ -106,6 +107,7 @@ async function runInContext<T>(
 export async function startVideoDownload(videoId: number): Promise<void> {
   const startedAt = Date.now();
   if (!(await claimForTranscription(videoId))) return;
+  await refreshSettings();
 
   await runInContext(videoId, async (ctx, video) => {
     try {
@@ -475,6 +477,7 @@ async function startVdcJob(ctx: VideoPipelineContext): Promise<boolean> {
 
 /** One check of a transcript queued at Supadata or VideoDownCut. */
 export async function pollJob(videoId: number): Promise<void> {
+  await refreshSettings();
   await runInContext(videoId, async (ctx, video) => {
     const result = video.supadataJobId
       ? await pollSupadataJob(ctx, video.supadataJobId)
@@ -512,6 +515,7 @@ async function pollVdcJob(
 /** Step B: from a saved transcript to the finished video. Returns false when another request owns the analysis. */
 export async function startAnalysis(videoId: number): Promise<boolean> {
   if (!(await claimForAnalysis(videoId))) return false;
+  await refreshSettings();
 
   await runInContext(videoId, async (ctx, video) => {
     await completeWithTranscript(ctx, video);

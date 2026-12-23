@@ -4,6 +4,7 @@ import { PromoCodeEntity } from './PromoCode';
 import { PromoCodeRedemptionEntity } from './PromoCodeRedemption';
 import { RateLimitHitEntity } from './RateLimitHit';
 import { RefreshTokenEntity } from './RefreshToken';
+import { SettingEntity } from './Setting';
 import { ShareReportEntity } from './ShareReport';
 import { UserEntity } from './User';
 import { VideoEntity } from './Video';
@@ -18,6 +19,7 @@ export const entities = [
   PromoCodeRedemptionEntity,
   RateLimitHitEntity,
   RefreshTokenEntity,
+  SettingEntity,
   ShareReportEntity,
   UserEntity,
   VideoEntity,

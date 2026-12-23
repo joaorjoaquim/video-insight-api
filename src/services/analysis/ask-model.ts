@@ -1,5 +1,6 @@
 import { OpenAI } from 'openai';
 import type { ZodType } from 'zod';
+import { paidFallbackEnabled } from '../../config/pipeline-limits';
 import { logVideoEvent } from '../../lib/log-video-event';
 import type { VideoPipelineContext } from '../../lib/video-types';
 
@@ -21,7 +22,10 @@ const plan = (): Try[] => {
     { provider: 'gemini', model },
     { provider: 'gemini', model: 'gemini-3.1-flash-lite' },
     { provider: 'gemini', model, waitMs: 2000 },
-    { provider: 'openai', model: 'gpt-4o-mini' },
+    // The only try that costs money: the owner can switch it off without a deploy.
+    ...(paidFallbackEnabled()
+      ? [{ provider: 'openai' as const, model: 'gpt-4o-mini' }]
+      : []),
   ];
 };
 

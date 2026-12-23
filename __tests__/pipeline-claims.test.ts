@@ -30,6 +30,9 @@ jest.mock('../src/services/credit.service', () => ({
 jest.mock('../src/lib/ledger', () => ({
   refundVideoCredits: jest.fn(async () => 100),
 }));
+jest.mock('../src/lib/settings', () => ({
+  refreshSettings: jest.fn(async () => {}),
+}));
 jest.mock('../src/lib/claim-video', () => ({
   claimForTranscription: jest.fn(),
   claimForAnalysis: jest.fn(),
@@ -64,6 +67,7 @@ import { failVideo } from '../src/lib/fail-video';
 import { refundVideoCredits } from '../src/lib/ledger';
 import { rewardReferrer } from '../src/services/credit.service';
 import * as claims from '../src/lib/claim-video';
+import { refreshSettings } from '../src/lib/settings';
 import * as providers from '../src/services/transcript-providers';
 import {
   pollJob,
@@ -570,6 +574,20 @@ describe('step A', () => {
     );
   });
 
+  it('reads the settings after its claim and before any limit', async () => {
+    await startVideoDownload(1);
+    expect(refreshSettings).toHaveBeenCalled();
+    const read = mocked(refreshSettings).mock.invocationCallOrder[0];
+    expect(mocked(claims.claimForTranscription).mock.invocationCallOrder[0]).toBeLessThan(read);
+    expect(read).toBeLessThan(mocked(providers.reserveDailyMinutes).mock.invocationCallOrder[0]);
+  });
+
+  it('reads no settings for a video another request owns', async () => {
+    mocked(claims.claimForTranscription).mockResolvedValue(false);
+    await startVideoDownload(1);
+    expect(refreshSettings).not.toHaveBeenCalled();
+  });
+
   it('fails with a refund when something unexpected breaks', async () => {
     mocked(providers.geminiTranscript).mockRejectedValue(new Error('secret'));
     const state = ledger(1);
@@ -651,6 +669,14 @@ describe('step B and the reaper', () => {
     expect(providers.reserveAnalysis).not.toHaveBeenCalled();
     expect(analyzeTranscript).not.toHaveBeenCalled();
     expect(claims.completeVideo).not.toHaveBeenCalled();
+  });
+
+  it('reads the settings after its claim and before any limit', async () => {
+    analyzing();
+    await startAnalysis(1);
+    const read = mocked(refreshSettings).mock.invocationCallOrder[0];
+    expect(mocked(claims.claimForAnalysis).mock.invocationCallOrder[0]).toBeLessThan(read);
+    expect(read).toBeLessThan(mocked(providers.reserveAnalysis).mock.invocationCallOrder[0]);
   });
 
   it('completes with the analysis, its version and language', async () => {
@@ -770,6 +796,17 @@ describe('queued jobs', () => {
       expect.stringContaining(`NOT IN ('transcribed', 'ai', 'reaped')`)
     );
     expect(refundVideoCredits).not.toHaveBeenCalled();
+  });
+
+  it('reads the settings before it checks a queued job', async () => {
+    mocked(VideoRepository.findOne).mockImplementation(async () =>
+      video({ supadataJobId: 'job-1', lastStage: 'job' })
+    );
+    mocked(providers.pollSupadataJob).mockResolvedValue('pending');
+    await pollJob(1);
+    expect(mocked(refreshSettings).mock.invocationCallOrder[0]).toBeLessThan(
+      mocked(providers.pollSupadataJob).mock.invocationCallOrder[0]
+    );
   });
 
   it('a job that failed at the provider stays the general failure', async () => {

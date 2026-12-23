@@ -1,3 +1,4 @@
+import { captionsEnabled } from '../../config/pipeline-limits';
 import type { VideoPipelineContext } from '../../lib/video-types';
 import { logVideoEvent } from '../../lib/log-video-event';
 import type { TranscriptResult, TranscriptSegment } from './types';
@@ -59,7 +60,7 @@ export async function supadataCaptions(
   TranscriptResult | { pending: true; jobId: string } | { busy: true } | null
 > {
   const apiKey = process.env.SUPADATA_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey || !captionsEnabled()) return null;
 
   const start = Date.now();
   const params = new URLSearchParams({
