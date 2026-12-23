@@ -18,6 +18,9 @@ interface ProviderConfig {
   readProfile: (accessToken: string) => Promise<OAuthProfile>;
 }
 
+// A provider that hangs must not hold the sign-in for the whole life of the function.
+const ANSWER_LIMIT_MS = 10_000;
+
 async function getJson<T>(
   url: string,
   accessToken: string,
@@ -25,6 +28,7 @@ async function getJson<T>(
 ): Promise<T> {
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}`, ...headers },
+    signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
   });
   if (!response.ok) {
     throw new Error(`Profile request answered ${response.status}`);
@@ -167,6 +171,7 @@ export async function readOAuthProfile(
       grant_type: 'authorization_code',
       redirect_uri: redirectUri(provider),
     }),
+    signal: AbortSignal.timeout(ANSWER_LIMIT_MS),
   });
   const answer = await response.json().catch(() => ({}));
   if (!response.ok || !answer.access_token) {

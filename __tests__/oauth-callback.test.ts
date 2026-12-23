@@ -212,6 +212,26 @@ describe('coming back', () => {
   });
 });
 
+describe('a provider that does not answer', () => {
+  it.each([
+    ['the token exchange', 0],
+    ['the profile request', 1],
+  ])('ends on our page when %s times out', async (_name, answered) => {
+    const { state, cookie } = await begin('google');
+    for (let i = 0; i < answered; i++) {
+      request.mockResolvedValueOnce(json({ access_token: 'provider-token' }));
+    }
+    request.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
+    const res = await comeBack('google', { code: 'c', state }, cookie?.value);
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe(`${CALLBACK}?error=oauth_failed`);
+    expect(request).toHaveBeenCalledTimes(answered + 1);
+    for (const [, init] of request.mock.calls) {
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+    }
+  });
+});
+
 describe('whose account it is', () => {
   const discord = { id: 'd1', username: 'ana', email: 'ana@example.com' };
   const github = { id: 7, login: 'ana', name: null };
