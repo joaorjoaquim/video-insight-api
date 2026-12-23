@@ -33,7 +33,8 @@ export const keepUsageOf = (manager: EntityManager, userId: number) =>
 /**
  * Reserves video seconds of today's paid budget, or tells which limit they do not fit: the user's or everyone's. It
  * writes the row itself because logVideoEvent hides insert errors: a reservation that is not stored must throw, never
- * let the call through. The reservation stays when the transcription fails, since its tokens may have been billed.
+ * let the call through. A failed transcription keeps what Google heard, since it may have been counted there;
+ * `releaseDailyMinutes` takes out what it never heard.
  */
 export async function reserveDailyMinutes(
   ctx: VideoPipelineContext,
@@ -66,6 +67,34 @@ export async function reserveDailyMinutes(
     });
     return 'ok';
   });
+}
+
+/**
+ * Takes out of the video's reservation the seconds Google was never asked, or refused, to hear. A new row with a
+ * negative amount: nothing is edited. It carries the reservation's own date, so a release after midnight lowers the
+ * day it belongs to and never the new one, and it is bounded by what was reserved. A video has one attempt, so one
+ * release; the NOT EXISTS is a second line, not a lock.
+ */
+export async function releaseDailyMinutes(
+  ctx: VideoPipelineContext,
+  seconds: number
+): Promise<void> {
+  if (seconds <= 0) return;
+  await connectionSource.query(
+    `INSERT INTO video_processing_logs
+            ("correlationId", "videoId", "userId", "videoUrl", stage, event, msg, provider, attempt, "outputSummary", "createdAt")
+     SELECT r."correlationId", r."videoId", r."userId", r."videoUrl", 'transcribe', 'completed', r.msg, 'gemini', 1,
+            jsonb_build_object('seconds', -LEAST($3::int, (r."outputSummary"->>'seconds')::int), 'released', true),
+            r."createdAt"
+       FROM video_processing_logs r
+      WHERE r."videoId" = $1 AND r.msg = $2 AND (r."outputSummary"->>'seconds')::int > 0
+        AND NOT EXISTS (
+          SELECT 1 FROM video_processing_logs done
+           WHERE done."videoId" = $1 AND done.msg = $2 AND (done."outputSummary"->>'seconds')::int < 0)
+      ORDER BY r.id DESC
+      LIMIT 1`,
+    [ctx.videoId, RESERVED, seconds]
+  );
 }
 
 /**

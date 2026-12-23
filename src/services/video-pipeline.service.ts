@@ -31,6 +31,7 @@ import {
   geminiTranscript,
   mapVdcStatusToTranscript,
   pollSupadataJob,
+  releaseDailyMinutes,
   reserveAnalysis,
   reserveDailyMinutes,
   supadataCaptions,
@@ -187,6 +188,7 @@ async function transcribeVideo(
         hasNoSpeech = attempt.fault === 'no_speech';
         isBusy = attempt.fault === 'busy';
         hasGeminiVerdict = !isBusy;
+        await releaseUnheard(ctx, attempt.unansweredSeconds);
       }
     } else if (
       // Google answers the same 400 for a missing video and for a bad key of ours; YouTube settles which one it is.
@@ -384,6 +386,26 @@ async function tryReserve(
       errorMessage: error instanceof Error ? error.message : 'Unknown error',
     });
     return null;
+  }
+}
+
+/** The day's allowance counts what Google heard. A release that cannot be stored leaves the reservation whole. */
+async function releaseUnheard(
+  ctx: VideoPipelineContext,
+  seconds: number
+): Promise<void> {
+  if (!(seconds > 0)) return;
+  try {
+    await releaseDailyMinutes(ctx, seconds);
+  } catch (error) {
+    await logVideoEvent({
+      ctx,
+      stage: 'transcribe',
+      event: 'failed',
+      msg: 'gemini_release_failed',
+      provider: 'gemini',
+      errorMessage: error instanceof Error ? error.message : 'Unknown error',
+    });
   }
 }
 

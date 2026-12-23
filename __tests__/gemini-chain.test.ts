@@ -4,7 +4,11 @@ jest.mock('../src/lib/log-video-event', () => ({
   logVideoEvent: jest.fn(async () => {}),
 }));
 jest.mock('../src/config/db.config', () => ({
-  connectionSource: { transaction: jest.fn(), getRepository: jest.fn() },
+  connectionSource: {
+    transaction: jest.fn(),
+    getRepository: jest.fn(),
+    query: jest.fn(async () => []),
+  },
 }));
 
 import { logVideoEvent } from '../src/lib/log-video-event';
@@ -20,6 +24,7 @@ import {
   parseTranscript,
   planWindows,
   pollSupadataJob,
+  releaseDailyMinutes,
   reserveAnalysis,
   reserveDailyMinutes,
   supadataCaptions,
@@ -387,7 +392,11 @@ describe('why a transcript could not be made', () => {
 
   it('hears nothing in any window: no speech, nothing kept', async () => {
     const sent = gemini(900, () => answer(''));
-    expect(await attempt(900)).toEqual({ windows: null, fault: 'no_speech' });
+    expect(await attempt(900)).toEqual({
+      windows: null,
+      fault: 'no_speech',
+      unansweredSeconds: 0,
+    });
     expect(sent).toHaveLength(3);
   });
 
@@ -409,7 +418,11 @@ describe('why a transcript could not be made', () => {
     sent = gemini(200, () => answer(''));
     result = await attempt(200);
     expect(sent).toHaveLength(2);
-    expect(result).toEqual({ windows: null, fault: 'no_speech' });
+    expect(result).toEqual({
+      windows: null,
+      fault: 'no_speech',
+      unansweredSeconds: 0,
+    });
   });
 
   it('a rate limit is busy', async () => {
@@ -429,13 +442,19 @@ describe('why a transcript could not be made', () => {
     expect(await attempt(900, Date.now() - 1)).toEqual({
       windows: null,
       fault: 'busy',
+      unansweredSeconds: 900,
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('a refusal of the request itself has no fault', async () => {
     gemini(900, ({ start }) => (start === 300 ? json(400) : undefined));
-    expect(await attempt(900)).toEqual({ windows: null, fault: null });
+    // The window Google refused was never heard; the two others had already been answered.
+    expect(await attempt(900)).toEqual({
+      windows: null,
+      fault: null,
+      unansweredSeconds: 300,
+    });
   });
 
   it('a blocked window has no fault', async () => {
@@ -454,8 +473,97 @@ describe('why a transcript could not be made', () => {
 
   it('without a key: no fault, no request', async () => {
     delete process.env.GEMINI_API_KEY;
-    expect(await attempt(900)).toEqual({ windows: null, fault: null });
+    expect(await attempt(900)).toEqual({
+      windows: null,
+      fault: null,
+      unansweredSeconds: 900,
+    });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('what the attempt did not use', () => {
+  const unused = async (duration: number) =>
+    (await attempt(duration)).unansweredSeconds;
+
+  it('is nothing when every window was answered', async () => {
+    gemini(900, () => undefined);
+    expect(await unused(900)).toBe(0);
+  });
+
+  it('is nothing for a window that was silent, blocked or lost', async () => {
+    gemini(900, ({ start }) => (start === 300 ? answer('') : undefined));
+    expect(await unused(900)).toBe(0);
+
+    gemini(900, ({ start }) =>
+      start >= 300 && start < 600 ? answer('', 'RECITATION') : undefined
+    );
+    expect(await unused(900)).toBe(0);
+
+    gemini(900, ({ start }) => {
+      if (start === 300) throw new Error('timeout');
+      return undefined;
+    });
+    expect(await unused(900)).toBe(0);
+  });
+
+  it('is every window refused after a rate limit', async () => {
+    const sent = gemini(5400, ({ start }) => (start === 300 ? json(429) : undefined));
+    const { unansweredSeconds } = await attempt(5400);
+    // Counted from what reached the fake Google: of 18 windows of 300 s, every one sent but the refused one was heard.
+    const heard = sent.length - 1;
+    expect(heard).toBeGreaterThan(0);
+    expect(heard).toBeLessThan(17);
+    expect(unansweredSeconds).toBe((18 - heard) * 300);
+  });
+
+  it('is a window that stayed overloaded, and one refused after an overload', async () => {
+    gemini(900, ({ start }) => (start === 300 ? json(503) : undefined));
+    expect(await unused(900)).toBe(300);
+
+    gemini(900, ({ start }, nth) => {
+      if (start !== 300) return undefined;
+      return nth === 0 ? json(503) : json(429);
+    });
+    expect(await unused(900)).toBe(300);
+  });
+
+  it('keeps a window lost after an overload, whatever its repeat gets', async () => {
+    gemini(900, ({ start }, nth) => {
+      if (start !== 300) return undefined;
+      if (nth === 0) return json(503);
+      if (nth === 1) throw new Error('timeout');
+      return json(429);
+    });
+    expect(await unused(900)).toBe(0);
+  });
+
+  it('keeps a lost answer whose repeat is refused', async () => {
+    gemini(900, ({ start }, nth) => {
+      if (start !== 300) return undefined;
+      if (nth === 0) throw new Error('timeout');
+      return json(429);
+    });
+    const result = await attempt(900);
+    expect(result.fault).toBe('busy');
+    expect(result.unansweredSeconds).toBe(0);
+  });
+
+  it('keeps a blocked window whose halves are refused', async () => {
+    gemini(900, ({ start, end }) => {
+      if (start === 300 && end === 600) return answer('', 'RECITATION');
+      return start >= 300 && start < 600 ? json(429) : undefined;
+    });
+    const result = await attempt(900);
+    expect(result.fault).toBe('busy');
+    expect(result.unansweredSeconds).toBe(0);
+  });
+
+  it("keeps a short video's silent window whose second request is refused", async () => {
+    gemini(200, (_request, nth) => (nth === 0 ? answer('') : json(429)));
+    const result = await attempt(200);
+    expect(result.fault).toBe('busy');
+    expect(result.unansweredSeconds).toBe(0);
   });
 });
 
@@ -587,6 +695,22 @@ describe('reserveDailyMinutes', () => {
     expect(await reserveDailyMinutes(ctx, 300)).toBe('user');
     expect(manager.insert).not.toHaveBeenCalled();
     delete process.env.GEMINI_USER_DAILY_MINUTES;
+  });
+});
+
+describe('releaseDailyMinutes', () => {
+  it('asks the database for one bounded row, and nothing for zero (the statement itself is proved on a real Postgres)', async () => {
+    await releaseDailyMinutes(ctx, 0);
+    expect(connectionSource.query).not.toHaveBeenCalled();
+
+    await releaseDailyMinutes(ctx, 120);
+    expect(connectionSource.query).toHaveBeenCalledTimes(1);
+    const [sql, args] = (connectionSource.query as jest.Mock).mock.calls[0];
+    expect(args).toEqual([1, 'gemini_minutes_reserved', 120]);
+    // Never more than was reserved, on the reservation's own day, and once.
+    expect(sql).toContain('LEAST(');
+    expect(sql).toContain('r."createdAt"');
+    expect(sql).toContain('NOT EXISTS');
   });
 });
 

@@ -62,6 +62,8 @@ export interface GeminiAttempt {
   /** The windows worth keeping, or null when there is nothing to keep. */
   windows: GeminiTranscript | null;
   fault: TranscriptFault | null;
+  /** Seconds of video Google never heard: every request for them was refused or met an overload. */
+  unansweredSeconds: number;
 }
 
 type Outcome =
@@ -80,6 +82,8 @@ interface Piece {
   segments: TimedSegment[] | null;
   /** How the last request for this piece ended. */
   kind: Outcome['kind'];
+  /** Some request for this window, or for the one it was split from, was answered or lost: it may have been counted. */
+  wasHeard: boolean;
 }
 
 interface GenerateContentResponse {
@@ -321,7 +325,9 @@ export async function geminiTranscript(
   duration: number,
   deadline: number
 ): Promise<GeminiAttempt> {
-  if (!process.env.GEMINI_API_KEY) return { windows: null, fault: null };
+  if (!process.env.GEMINI_API_KEY) {
+    return { windows: null, fault: null, unansweredSeconds: duration };
+  }
 
   const windows = planWindows(duration);
   const limit = createLimiter(MAX_IN_FLIGHT);
@@ -456,10 +462,18 @@ export async function geminiTranscript(
     }
   };
 
-  const toPiece = (window: TranscriptWindow, outcome: Outcome): Piece => ({
+  const reachedGoogle = (outcome: Outcome) =>
+    outcome.kind !== 'refused' && outcome.kind !== 'overloaded';
+
+  const toPiece = (
+    window: TranscriptWindow,
+    outcome: Outcome,
+    wasHeardBefore = false
+  ): Piece => ({
     window,
     segments: outcome.kind === 'good' ? outcome.segments : null,
     kind: outcome.kind,
+    wasHeard: wasHeardBefore || reachedGoogle(outcome),
   });
 
   const transcribeWindow = async (
@@ -469,26 +483,34 @@ export async function geminiTranscript(
     if (first.kind === 'dropped' && !halted()) {
       // A lost answer may have been billed, so the window gets this one repeat and nothing after it.
       await sleep(OVERLOAD_WAITS_MS[0]);
-      return [toPiece(window, await ask(window, 2))];
+      return [toPiece(window, await ask(window, 2), true)];
     }
     if (first.kind === 'unusable' && !halted()) {
       // Google blocks output that looks like published text (RECITATION), which happens when a lecture reads the law
       // aloud. Shorter pieces at a higher temperature get through.
       return Promise.all(
         halves(window, duration).map(async (half) =>
-          toPiece(half, await ask(half, 2, { temperature: 1 }))
+          toPiece(half, await ask(half, 2, { temperature: 1 }), true)
         )
       );
     }
     if (first.kind === 'silent' && windows.length === 1 && !halted()) {
       // One empty answer would decide that the whole video has no speech, so it is asked for once more.
-      return [toPiece(window, await ask(window, 2))];
+      return [toPiece(window, await ask(window, 2), true)];
     }
     return [toPiece(window, first)];
   };
 
   const pieces = (await Promise.all(windows.map(transcribeWindow))).flat();
-  if (stop.signal.aborted) return { windows: null, fault: null };
+  const unansweredSeconds = pieces
+    .filter((piece) => !piece.wasHeard)
+    .reduce(
+      (sum, { window }) => sum + (window.end ?? duration) - window.start,
+      0
+    );
+  if (stop.signal.aborted) {
+    return { windows: null, fault: null, unansweredSeconds };
+  }
 
   await fixTranslatedPieces(pieces, request);
 
@@ -504,7 +526,7 @@ export async function geminiTranscript(
     pieces.map((piece) => piece.kind),
     segments.length
   );
-  if (!segments.length) return { windows: null, fault };
+  if (!segments.length) return { windows: null, fault, unansweredSeconds };
 
   return {
     windows: {
@@ -514,6 +536,7 @@ export async function geminiTranscript(
         .map((piece) => piece.window),
     },
     fault,
+    unansweredSeconds,
   };
 }
 

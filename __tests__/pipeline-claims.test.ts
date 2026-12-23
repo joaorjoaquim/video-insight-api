@@ -45,6 +45,7 @@ jest.mock('../src/services/transcript-providers', () => ({
   geminiTranscript: jest.fn(),
   mapVdcStatusToTranscript: jest.fn(),
   pollSupadataJob: jest.fn(),
+  releaseDailyMinutes: jest.fn(),
   reserveAnalysis: jest.fn(),
   reserveDailyMinutes: jest.fn(),
   supadataCaptions: jest.fn(),
@@ -165,7 +166,9 @@ beforeEach(() => {
   mocked(providers.geminiTranscript).mockResolvedValue({
     windows: { segments: [], missing: [] },
     fault: null,
+    unansweredSeconds: 0,
   });
+  mocked(providers.releaseDailyMinutes).mockResolvedValue(undefined);
   mocked(providers.assembleTranscript).mockReturnValue(transcript);
   mocked(providers.supadataCaptions).mockResolvedValue(null);
 });
@@ -525,6 +528,46 @@ describe('step A', () => {
       expect.objectContaining({ provider: 'supadata' })
     );
     expect(failureCode(state)).toEqual([]);
+  });
+
+  it('gives back the seconds Gemini never heard, once', async () => {
+    mocked(providers.geminiTranscript).mockResolvedValue({
+      windows: null,
+      fault: 'busy',
+      unansweredSeconds: 480,
+    });
+    ledger(1);
+    await startVideoDownload(1);
+    expect(providers.releaseDailyMinutes).toHaveBeenCalledTimes(1);
+    expect(providers.releaseDailyMinutes).toHaveBeenCalledWith(
+      expect.objectContaining({ videoId: 1, userId: 7 }),
+      480
+    );
+  });
+
+  it('gives nothing back when every window was heard', async () => {
+    await startVideoDownload(1);
+    expect(claims.saveTranscript).toHaveBeenCalledTimes(1);
+    expect(providers.releaseDailyMinutes).not.toHaveBeenCalled();
+  });
+
+  it('goes on when the release cannot be stored', async () => {
+    mocked(providers.geminiTranscript).mockResolvedValue({
+      windows: { segments: [], missing: [] },
+      fault: null,
+      unansweredSeconds: 300,
+    });
+    mocked(providers.releaseDailyMinutes).mockRejectedValue(new Error('db'));
+    const state = ledger(1);
+    await startVideoDownload(1);
+    expect(claims.saveTranscript).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ provider: 'gemini' })
+    );
+    expect(failureCode(state)).toEqual([]);
+    expect(logVideoEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ msg: 'gemini_release_failed' })
+    );
   });
 
   it('fails with a refund when something unexpected breaks', async () => {
