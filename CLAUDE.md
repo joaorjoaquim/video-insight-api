@@ -252,7 +252,7 @@ npm run migration:run
 npm run migration:revert
 ```
 
-npm is the only package manager: `package-lock.json` is what CI tests and what Vercel installs (no `yarn.lock`), on Node 22 (`engines`). `@fastify/static` 10 requires an ES-module-only package (`content-disposition` 3); Node 22 loads it with `require()` and jest cannot, so `jest.config.js` sends that one package through `__tests__/helpers/esm-to-cjs.js`.
+npm is the only package manager: `package-lock.json` is what CI tests and what Vercel installs (no `yarn.lock`). The Vercel function cannot `require()` a package that is ES modules only, although Node 22 on a developer's machine, `tsx` and jest can: `@fastify/static` 10 asks for `content-disposition` 3, which is one, so `overrides` in `package.json` keeps it at 2 (same `create`, the only function used, and only by `reply.download`, which nothing here calls). Before pushing a dependency change, run `node scripts/api-load-check.mjs` from the workspace root: it loads the compiled server with `--no-experimental-require-module`.
 
 See `.env.example` for required environment variables. New vars added for growth system:
 
