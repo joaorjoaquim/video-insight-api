@@ -252,6 +252,8 @@ npm run migration:run
 npm run migration:revert
 ```
 
+npm is the only package manager: `package-lock.json` is what CI tests and what Vercel installs (no `yarn.lock`), on Node 22 (`engines`). `@fastify/static` 10 requires an ES-module-only package (`content-disposition` 3); Node 22 loads it with `require()` and jest cannot, so `jest.config.js` sends that one package through `__tests__/helpers/esm-to-cjs.js`.
+
 See `.env.example` for required environment variables. New vars added for growth system:
 
 ```env
