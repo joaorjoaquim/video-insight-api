@@ -7,11 +7,20 @@ const isTestEnv =
   process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'homolog';
 
 const MAX_RETRIES = 3;
+
+// The entities are applied to the database only on a developer's own machine. On Vercel, and against any remote host,
+// the API connects and changes nothing: what would change is rehearsed with scripts/db-schema.mjs in the workspace.
+const syncsSchema =
+  process.env.NODE_ENV === 'development' &&
+  !process.env.VERCEL &&
+  ['localhost', '127.0.0.1'].includes(process.env.DB_HOST || 'localhost');
+
 const baseConfig: Partial<DataSourceOptions> = {
   type: 'postgres',
   entities,
   migrations: [__dirname + '/../migrations/*.{js,ts}'],
-  synchronize: true,
+  synchronize: syncsSchema,
+  installExtensions: syncsSchema,
   ssl: {
     rejectUnauthorized: false,
   },

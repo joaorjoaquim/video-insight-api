@@ -252,6 +252,8 @@ npm run migration:run
 npm run migration:revert
 ```
 
+The API creates and alters tables only on a local database (`NODE_ENV=development`, a `DB_HOST` of `localhost` or `127.0.0.1`, not on Vercel: `syncsSchema` in `src/config/db.config.ts`). Anywhere else it connects and changes nothing: rehearse what the entities would change with `node scripts/db-schema.mjs --env <file>` from the workspace root, which cannot write. A table change in production is a reviewed script of its own, run with the owner's go before the deploy that needs it.
+
 npm is the only package manager: `package-lock.json` is what CI tests and what Vercel installs (no `yarn.lock`). The Vercel function cannot `require()` a package that is ES modules only, although Node 22 on a developer's machine, `tsx` and jest can: `@fastify/static` 10 asks for `content-disposition` 3, which is one, so `overrides` in `package.json` keeps it at 2 (same `create`, the only function used, and only by `reply.download`, which nothing here calls). Before pushing a dependency change, run `node scripts/api-load-check.mjs` from the workspace root: it loads the compiled server with `--no-experimental-require-module`.
 
 See `.env.example` for required environment variables. New vars added for growth system:
@@ -307,7 +309,7 @@ Pipeline: `GEMINI_API_KEY`, optional `GEMINI_MODEL`, `MAX_VIDEO_MINUTES`, `GEMIN
 ### ✅ Fixed: No indices on Video and CreditTransaction tables — full table scans
 **Files:** `src/entities/Video.ts`, `src/entities/CreditTransaction.ts`  
 **Issue:** Every `WHERE userId = ?` query on `videos` and `credit_transactions` performed a full table scan. No `@Index` decorators existed on either entity.  
-**Fix:** Added composite indices via class-level `@Index` decorators. `VideoEntity`: `@Index(['userId', 'createdAt'])` and `@Index(['userId', 'status'])`. `CreditTransactionEntity`: `@Index(['userId', 'createdAt'])`. With `synchronize: true` in `db.config.ts`, indices are created automatically on next server start. Commit: `ef56dcd`.
+**Fix:** Added composite indices via class-level `@Index` decorators. `VideoEntity`: `@Index(['userId', 'createdAt'])` and `@Index(['userId', 'status'])`. `CreditTransactionEntity`: `@Index(['userId', 'createdAt'])`. At the time the schema sync created them on the next server start; since T0.4 that happens only on a local database. Commit: `ef56dcd`.
 
 ### ✅ Fixed: GET /credits uses offset pagination — degrades with volume
 **Files:** `src/services/credit.service.ts`, `src/controllers/credit.controller.ts`, `src/schemas/credit.schema.ts`, `src/routes/credit.routes.ts`  

@@ -47,7 +47,7 @@ npm run dev            # http://localhost:5000, docs in /docs
 npx jest               # no database needed
 ```
 
-The first start creates the tables (`synchronize`), so never point a development copy at a database you care about. Without `GEMINI_API_KEY` the pipeline goes straight to existing captions.
+The first start creates the tables, but only on a local database (`NODE_ENV=development` and a `DB_HOST` of `localhost` or `127.0.0.1`); anywhere else the API connects and changes nothing. Without `GEMINI_API_KEY` the pipeline goes straight to existing captions.
 
 Endpoints, entities, credit rules and conventions: [CLAUDE.md](CLAUDE.md). Types and tests are checked on every push.
 
