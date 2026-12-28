@@ -238,6 +238,16 @@ describe('submission answers', () => {
     expect(claimForTranscription).toHaveBeenCalledWith(1);
   });
 
+  it('gives back a video the person already has finished, and starts nothing', async () => {
+    const video = row({ status: 'completed' });
+    mocked(createVideoWithCredits).mockResolvedValue({ ok: true, video, created: false });
+    mocked(claimForTranscription).mockClear();
+    const res = await post();
+    expect(res.statusCode).toBe(201);
+    expect(res.json()).toMatchObject({ id: video.id, status: 'completed' });
+    expect(claimForTranscription).not.toHaveBeenCalled();
+  });
+
   it('brakes a person who keeps posting, with a code of its own', async () => {
     mocked(createVideoWithCredits).mockResolvedValue({ ok: false, code: 'UNSUPPORTED_URL', message: 'm' });
     let res = await post();

@@ -10,7 +10,9 @@ import { VideoEntity } from '../entities/Video';
 import { buildPipelineContext } from '../lib/fail-video';
 import { generateCorrelationId } from '../lib/generate-correlation-id';
 import { logVideoEvent } from '../lib/log-video-event';
+import { PROMPT_VERSION } from './analysis/prompts';
 import { extractYouTubeId, vdcEnabled } from './transcript-providers';
+import { SUMMARY_COLUMNS } from './video-read.service';
 
 // The duration is only known after submission, so every video costs the same.
 export const VIDEO_PRICE = 5;
@@ -28,8 +30,14 @@ type RefusalCode =
   | 'TOO_MANY_IN_PROGRESS'
   | 'INSUFFICIENT_CREDITS';
 
+/** A video that already existed goes back as its card: never the transcript or the analysis. */
+const EXISTING_COLUMNS = [...SUMMARY_COLUMNS, 'correlationId'] as const;
+const existingColumns = EXISTING_COLUMNS.map((column) => `video.${column}`);
+export type ExistingVideo = Pick<VideoEntity, (typeof EXISTING_COLUMNS)[number]>;
+
 export type SubmissionResult =
-  | { ok: true; video: VideoEntity; created: boolean }
+  | { ok: true; video: VideoEntity; created: true }
+  | { ok: true; video: ExistingVideo; created: false }
   | { ok: false; code: RefusalCode; message: string };
 
 const refuse = (code: RefusalCode, message: string): SubmissionResult => ({
@@ -41,7 +49,8 @@ const refuse = (code: RefusalCode, message: string): SubmissionResult => ({
 /**
  * Charges and creates a video, all or nothing. One user's submissions run one at a time (advisory lock), so parallel
  * requests can neither spend the same credits twice nor get past the limit of videos in progress. Sending a link that
- * is already being processed returns that video without charging again.
+ * is already being processed returns that video without charging again, and so does a link the person already has
+ * finished in this language on the current version of the analysis: nobody pays twice for the same result.
  */
 export async function createVideoWithCredits(
   videoUrl: string,
@@ -60,8 +69,9 @@ export async function createVideoWithCredits(
     async (manager): Promise<SubmissionResult> => {
       await lockSubmissions(manager, userId);
 
-      const inProgress = await manager
+      const inProgress: ExistingVideo[] = await manager
         .createQueryBuilder(VideoEntity, 'video')
+        .select(existingColumns)
         .where('video.userId = :userId', { userId })
         .andWhere(`video.status NOT IN ('completed', 'failed')`)
         .andWhere(`video.createdAt > now() - interval '1 hour'`)
@@ -70,6 +80,28 @@ export async function createVideoWithCredits(
         (video) => youtubeId !== null && video.videoId === youtubeId
       );
       if (same) return { ok: true, video: same, created: false };
+
+      if (youtubeId) {
+        // A version that is not a small integer is no version: the cast must never throw inside this transaction.
+        const finished: ExistingVideo | null = await manager
+          .createQueryBuilder(VideoEntity, 'video')
+          .select(existingColumns)
+          .where('video.userId = :userId', { userId })
+          .andWhere(`video.status = 'completed'`)
+          .andWhere('video.videoId = :youtubeId', { youtubeId })
+          .andWhere(`video.dashboard->'meta'->>'language' = :language`, {
+            language,
+          })
+          .andWhere(
+            `CASE WHEN video.dashboard->'meta'->>'promptVersion' ~ '^[0-9]{1,9}$'
+                  THEN (video.dashboard->'meta'->>'promptVersion')::int >= :version
+                  ELSE false END`,
+            { version: PROMPT_VERSION }
+          )
+          .orderBy('video.id', 'DESC')
+          .getOne();
+        if (finished) return { ok: true, video: finished, created: false };
+      }
       if (inProgress.length >= MAX_IN_PROGRESS) {
         return refuse(
           'TOO_MANY_IN_PROGRESS',
